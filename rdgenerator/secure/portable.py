@@ -196,6 +196,13 @@ def android(target):
         text.replace("signingConfig signingConfigs.release", "signingConfig signingConfigs.debug"),
         encoding="utf-8",
     )
+    # Match the upstream Android release build. The default 1 GiB heap
+    # can run out during R8 and the release lint tasks on a clean runner.
+    properties = app.parent / "gradle.properties"
+    properties.write_text(
+        properties.read_text(encoding="utf-8").replace("org.gradle.jvmargs=-Xmx1024M", "org.gradle.jvmargs=-Xmx2g"),
+        encoding="utf-8",
+    )
     # cargo-ndk 3.1.2 configures the linker but these scripts don't pass
     # --bindgen. Use the Android NDK headers for target bindings.
     # All pinned ndk_*.sh scripts target API 21. ARMv7 has three different
