@@ -165,7 +165,7 @@ jobs:
         shell: bash
         working-directory: source
         run: |
-          python -I - <<'PY'
+          python -I -X utf8 - <<'PY'
           from pathlib import Path
           import struct
           from uuid import UUID
