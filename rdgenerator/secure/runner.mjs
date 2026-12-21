@@ -1,7 +1,7 @@
 // Node built-ins only. Keep master key access separate from the build toolchain.
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream, readFileSync, writeFileSync,
-         rmSync, mkdirSync, statSync, appendFileSync } from 'node:fs';
+         rmSync, mkdirSync, statSync, appendFileSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -92,7 +92,9 @@ function unlock(planning) {
     const bridges = include.filter(t => t.platform === t.bridgeId);
     const packages = targets.filter(t => t.source);
     const route = {platform:include[0].platform, ref:include[0].ref, matrix:JSON.stringify({include}),
-      bridges:JSON.stringify({include:bridges}), packages:JSON.stringify({include:packages})};
+      bridges:JSON.stringify({include:bridges}), packages:JSON.stringify({include:packages}),
+      x64_only:JSON.stringify({include:packages.filter(t => t.source === 'linux')}),
+      arm_only:JSON.stringify({include:packages.filter(t => t.source === 'linux-arm64')})};
     for (const [key, value] of Object.entries(route)) appendFileSync(env.GITHUB_OUTPUT, key+'='+value+'\n');
   } else {
     const job = plan(doc,env.RDGEN_TARGET);
@@ -148,13 +150,55 @@ async function sealImage(source, output, key, resultAAD) {
   if (statSync(output).size !== size + 28) throw Error();
 }
 
-// Never print the decrypted fields, tool output, paths derived from the app name,
-// or a child process exception. Public logs only carry fixed stage names.
+// Private compiler output can contain customer settings. Only a fixed diagnostic
+// label may reach Actions. Linux logs live in the private job directory until exit.
+function linuxDiagnostic(tail) {
+  const categories = [
+    [/No space left on device|ENOSPC/i, 'runner disk space'],
+    [/signal: 9|out of memory|Killed signal terminated/i, 'runner memory'],
+    [/failed to (?:fetch|download|clone)|could not resolve host|connection timed out|HTTP error/i, 'dependency download'],
+    [/lock file .*needs to be updated|requires rustc|rustc .*not supported/i, 'Cargo toolchain or lockfile'],
+    [/failed to run custom build command|could not find .*\.pc|pkg.config exited/i, 'native dependency or Rust build script'],
+    [/^error\[E\d+\]/m, 'Rust compiler'],
+    [/undefined reference|linking with .* failed|ld\.lld: error/i, 'native linker'],
+    [/Could NOT find|CMake Error|cmake_minimum_required/i, 'CMake configuration'],
+    [/ninja: build stopped|clang: error:/i, 'native compilation'],
+    [/Failed to compile application|Target kernel_snapshot|Error: .*\.dart|\.dart:\d+:\d+: Error/i, 'Flutter compiler'],
+    [/libdrmtap|staged binary is not a drm/i, 'DRM library build or verification'],
+    [/Invalid AppImage|AppImageBuilder|AppRun/i, 'AppImage recipe or runtime'],
+    [/flatpak-builder|build-bundle|build-import-bundle|ostree/i, 'Flatpak recipe or repository'],
+    [/makepkg|Invalid Arch package|PKGBUILD/i, 'Arch Linux recipe'],
+    [/rpmbuild|RPM architecture|RPM content/i, 'RPM recipe'],
+    [/dpkg-deb|DEB architecture|DEB metadata/i, 'DEB creation or metadata'],
+    [/Wrong ELF|Wrong Linux runner|Unexpected packaging runner/i, 'architecture check'],
+    [/FileNotFoundError|Expected one package/i, 'expected tool or file missing'],
+  ];
+  return categories.find(([pattern]) => pattern.test(tail))?.[1] || 'unclassified build error';
+}
+
 function run(cmd, args, input, extra = {}) {
-  const result = spawnSync(cmd, args, {
-    input, env: { ...env, ...extra }, stdio: ['pipe', 'ignore', 'ignore'],
-  });
-  if (result.error || result.status !== 0) throw Error();
+  const diagnose = env.RDGEN_TARGET?.startsWith('linux') && extra.PRIVATE_DIR;
+  const path = tool('private/build-output.tmp');
+  const fd = diagnose ? openSync(path, 'wx+', 0o600) : null;
+  try {
+    const result = spawnSync(cmd, args, {
+      input, env: { ...env, ...extra }, stdio: ['pipe', fd ?? 'ignore', fd ?? 'ignore'],
+    });
+    if (result.error || result.status !== 0) {
+      if (fd !== null) {
+        const size = fstatSync(fd).size;
+        const tail = Buffer.alloc(Math.min(size, 128 * 1024));
+        readSync(fd, tail, 0, tail.length, size - tail.length);
+        stage += ' (' + linuxDiagnostic(tail.toString('utf8')) + ')';
+      }
+      throw Error();
+    }
+  } finally {
+    if (fd !== null) {
+      closeSync(fd);
+      rmSync(path, {force:true});
+    }
+  }
 }
 
 let stage = 'authentication (check protected environment key, master branch, 6h expiry and debug mode)';
