@@ -1,0 +1,314 @@
+"""Offline tests. Use manage.py test rdgenerator.secure.checks with intel_settings."""
+
+import base64
+import io
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from cryptography.exceptions import InvalidTag
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.test import Client, TestCase, override_settings
+
+from rdgenerator.models import GithubRun
+
+from . import github
+from .client import DEFAULTS, OPTIONS, validate
+from .forms import IntelForm
+from .seal import open_image, seal_request
+
+REPO = "sample/rdgen"
+RUN_ID = 123456
+FIELDS = dict(
+    DEFAULTS,
+    app_name="PrivateClient",
+    id_server="id.example.test:21116",
+    public_key=base64.b64encode(bytes(range(32))).decode(),
+    api_server="https://api.example.test",
+    relay_server="relay.example.test:21117",
+    language="zh-cn",
+    view_style="adaptive",
+    image_quality="low",
+    direction="incoming",
+    clipboard="N",
+    file_transfer="N",
+    idle_minutes="15",
+    default_settings="enable-abr=Y;show-remote-cursor=Y",
+    override_settings="theme=light;enable-lan-discovery=N;show-quality-monitor=Y",
+)
+MARKER = b"simulated private disk image; not an actual Mac build"
+
+
+def zipped(data):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(github.PAYLOAD, data)
+    return out.getvalue()
+
+
+def response(value):
+    result = MagicMock(status_code=200)
+    result.json.return_value = value
+    result.__enter__.return_value = result
+    return result
+
+
+@override_settings(
+    RDGEN_REPO=REPO, RDGEN_BUILD_KEY=secrets.token_hex(32), GHBEARER="github_pat_" + secrets.token_hex(24)
+)
+class PrivateBuildTests(TestCase):
+    def setUp(self):
+        self.admin = get_user_model().objects.create_superuser(username="operator")
+        self.client.force_login(self.admin)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / "rdgen-intel"
+        self.work.mkdir()
+        self.event = self.root / "event.json"
+        self.key = settings.RDGEN_BUILD_KEY
+        for name in ("runner.mjs", "client.py"):
+            shutil.copy(Path(__file__).with_name(name), self.work / name)
+        # Only replace build.py and DMG packaging on Linux. Real validation, source patch,
+        # Node encryption, Python decryption and HTTP download views are exercised.
+        cfg = self.root / "libs/hbb_common/src/config.rs"
+        cfg.parent.mkdir(parents=True)
+        tables = (
+            "DEFAULT_SETTINGS",
+            "OVERWRITE_SETTINGS",
+            "HARD_SETTINGS",
+            "DEFAULT_LOCAL_SETTINGS",
+            "OVERWRITE_LOCAL_SETTINGS",
+            "DEFAULT_DISPLAY_SETTINGS",
+            "OVERWRITE_DISPLAY_SETTINGS",
+        )
+        cfg.write_text(
+            "\n".join(
+                f"pub static ref {t}: RwLock<HashMap<String, String>> = Default::default();" for t in tables
+            )
+        )
+        (self.root / "build.py").write_text(
+            'import os\nassert "RDGEN_BUILD_KEY" not in os.environ\n'
+            'print(open("libs/hbb_common/src/config.rs").read())\n'
+        )
+        self.plain = MARKER + secrets.token_bytes(1024 * 1024 + 15)
+        (self.root / "fake.bin").write_bytes(self.plain)
+        (self.work / "package.sh").write_text(
+            'set -eu\necho "$APP_NAME" >&2\ncp fake.bin "$PRIVATE_DIR/client.dmg"\n'
+        )
+
+    def run_step(self, step, token, *, key=None, ok=True):
+        self.event.write_text(json.dumps({"inputs": {"encrypted_request": token}}))
+        env = {
+            "PATH": os.environ["PATH"],
+            "RUNNER_TEMP": str(self.root),
+            "GITHUB_REPOSITORY": REPO,
+            "GITHUB_RUN_ID": str(RUN_ID),
+            "GITHUB_REF": "refs/heads/master",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_EVENT_PATH": str(self.event),
+        }
+        if step == "unlock":
+            env["RDGEN_BUILD_KEY"] = self.key if key is None else key
+        p = subprocess.run(
+            ["node", str(self.work / "runner.mjs"), step],
+            cwd=self.root,
+            env=env,
+            check=False,
+            capture_output=True,
+            timeout=20,
+        )
+        logs = p.stdout + p.stderr
+        for value in (
+            self.key,
+            token,
+            FIELDS["app_name"],
+            FIELDS["id_server"],
+            FIELDS["public_key"],
+            FIELDS["api_server"],
+        ):
+            self.assertNotIn(value.encode(), logs)
+        self.assertEqual(p.returncode == 0, ok, logs[:150])
+
+    def make_image(self, token):
+        self.run_step("unlock", token)
+        self.run_step("build", token)
+        self.assertFalse((self.work / "job.keys").exists())
+        self.assertFalse((self.work / "private").exists())
+        data = (self.work / github.PAYLOAD).read_bytes()
+        self.assertNotIn(MARKER, data)
+        return data
+
+    def test_admin_permissions_and_fallbacks(self):
+        for url in ("/", "/jobs/123456/", "/jobs/123456/download/"):
+            self.assertEqual(Client().get(url, secure=True).status_code, 302)
+        self.assertEqual(self.client.get("/", secure=False).status_code, 301)
+        self.assertContains(self.client.get("/", secure=True), "加密并提交构建")
+        self.assertEqual(self.client.get("/api/generate", secure=True).status_code, 404)
+        self.assertEqual(self.client.get("/jobs/123456/download/", secure=True).status_code, 404)
+        other = get_user_model().objects.create_user(username="not-an-admin", is_staff=True)
+        self.client.force_login(other)
+        self.assertEqual(self.client.get("/", secure=True).status_code, 302)
+
+    def test_real_login_and_logout(self):
+        self.client.logout()
+        password = secrets.token_urlsafe(24)
+        self.admin.set_password(password)
+        self.admin.save()
+        page = self.client.post(
+            "/login/", {"username": self.admin.username, "password": password, "next": "/"}, secure=True
+        )
+        self.assertEqual(page.status_code, 302)
+        self.assertTrue(self.client.cookies[settings.SESSION_COOKIE_NAME]["secure"])
+        resp = self.client.get("/", secure=True)
+        self.assertContains(resp, "加密并提交构建")
+        self.assertNotContains(resp, settings.RDGEN_BUILD_KEY)
+        self.assertNotContains(resp, settings.GHBEARER)
+        self.client.post("/logout/", secure=True)
+        self.assertEqual(self.client.get("/", secure=True).status_code, 302)
+
+    def test_csrf(self):
+        c = Client(enforce_csrf_checks=True)
+        c.force_login(self.admin)
+        self.assertEqual(c.post("/", FIELDS, secure=True).status_code, 403)
+        c.get("/", secure=True)
+        with patch.object(github, "dispatch", return_value=(secrets.token_hex(32), RUN_ID)):
+            r = c.post(
+                "/",
+                FIELDS,
+                secure=True,
+                HTTP_ORIGIN="https://testserver",
+                HTTP_X_CSRFTOKEN=c.cookies[settings.CSRF_COOKIE_NAME].value,
+            )
+        self.assertEqual(r.status_code, 302)
+
+    def test_validation(self):
+        self.assertEqual(set(DEFAULTS), set(IntelForm().fields))
+        self.assertEqual(len(OPTIONS), 33)
+        for name, field in IntelForm().fields.items():
+            for value, _ in getattr(field, "choices", ()):
+                self.assertTrue(IntelForm(dict(DEFAULTS, **{name: value})).is_valid())
+        for invalid in (
+            {"app_name": "bad/path"},
+            {"idle_minutes": "65536"},
+            {"public_key": "private"},
+            {"id_server": "id.example.test"},
+            {"api_server": "https://user:pass@example.test"},
+            {"override_settings": "password=invalid"},
+            {"default_settings": "allow-remove-wallpaper=Y"},
+            {"default_settings": "theme=dark;theme=light"},
+            {"keyboard": "true"},
+            {"override_settings": "theme=$(invalid)"},
+            {"foo": "invalid"},
+        ):
+            with self.assertRaises(ValueError):
+                validate(invalid)
+
+    def test_request_rejection(self):
+        _, token = seal_request(FIELDS, self.key, REPO)
+        self.assertNotEqual(token, seal_request(FIELDS, self.key, REPO)[1])
+        self.assertEqual(len(token), len(seal_request(DEFAULTS, self.key, REPO)[1]))
+        wrong = token[:200] + ("a" if token[200] != "a" else "b") + token[201:]
+        with patch("time.time", return_value=time.time() - 22000):
+            expired = seal_request(FIELDS, self.key, REPO)[1]
+        for bad in (
+            wrong,
+            token[:-1],
+            "SAMPLE_INVALID_INPUT_DO_NOT_ECHO",
+            expired,
+            seal_request(FIELDS, self.key, "different/repo")[1],
+        ):
+            self.run_step("unlock", bad, ok=False)
+        for key in (secrets.token_hex(32), "", "bad-key"):
+            self.run_step("unlock", token, key=key, ok=False)
+        self.assertFalse((self.work / "job.keys").exists())
+
+    def test_no_unverified_plaintext(self):
+        salt, token = seal_request(dict(FIELDS, app_name="RustDesk"), self.key, REPO)
+        data = self.make_image(token)
+        broken = data[:23] + bytes([data[23] ^ 1]) + data[24:]
+        for payload, key, run, request in [
+            (broken, self.key, RUN_ID, salt),
+            (data[:-1], self.key, RUN_ID, salt),
+            (data, self.key, RUN_ID + 1, salt),
+            (data, secrets.token_hex(32), RUN_ID, salt),
+            (data, self.key, RUN_ID, secrets.token_hex(32)),
+        ]:
+            with self.assertRaises((InvalidTag, ValueError)):
+                open_image(io.BytesIO(payload), len(payload), key, REPO, request, run)
+
+    @patch("rdgenerator.secure.github.requests.request")
+    def test_django_to_runner_and_back(self, api):
+        api.return_value = response({"workflow_run_id": RUN_ID})
+        data = dict(FIELDS, app_name="RustDesk")
+        start = self.client.post("/", data, secure=True)
+        self.assertEqual(start.status_code, 302)
+        self.assertEqual(start.url, "/jobs/123456/")
+        self.assertEqual(GithubRun.objects.count(), 1)
+        wire = api.call_args.kwargs["json"]
+        self.assertEqual(set(wire["inputs"]), {"encrypted_request"})
+        for hidden in [data[k] for k in ("id_server", "public_key", "api_server", "relay_server")]:
+            self.assertNotIn(hidden, json.dumps(wire))
+        encrypted = self.make_image(wire["inputs"]["encrypted_request"])
+        patched = (self.root / "libs/hbb_common/src/config.rs").read_text()
+        for name in ("id.example.test", "zh-cn", "image_quality", "theme", "show_remote_cursor", "conn-type"):
+            self.assertIn(name, patched)
+        success = response(
+            {
+                "id": RUN_ID,
+                "path": ".github/workflows/intel-mac-dmg.yml",
+                "event": "workflow_dispatch",
+                "head_branch": "master",
+                "conclusion": "success",
+            }
+        )
+        listing = response(
+            {
+                "artifacts": [
+                    {"name": "bridge-artifact", "id": 10},
+                    {"name": github.ARTIFACT, "id": 11, "expired": False},
+                ]
+            }
+        )
+        storage = response(None)
+        storage.status_code = 302
+        storage.headers = {"Location": "https://sample.blob.core.windows.net/objects/dummy"}
+        api.side_effect = [success, success, listing, storage, success, listing, storage]
+        self.assertContains(self.client.get(start.url, secure=True), "下载 Intel Mac DMG")
+        with patch("rdgenerator.secure.github.requests.Session") as session:
+            storage_client = session.return_value.__enter__.return_value
+            result = storage_client.get.return_value.__enter__.return_value
+            result.status_code = 200
+            result.iter_content.return_value = [zipped(encrypted)]
+            r = self.client.get(start.url + "download/", secure=True)
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("no-store", r["Cache-Control"])
+            self.assertEqual(b"".join(r.streaming_content), self.plain)
+            self.assertNotIn("headers", storage_client.get.call_args.kwargs)
+            self.assertFalse(storage_client.get.call_args.kwargs["allow_redirects"])
+            result.iter_content.return_value = [zipped(encrypted[:-1])]
+            r = self.client.get(start.url + "download/", secure=True)
+            self.assertEqual(r.status_code, 502)
+            self.assertNotIn(MARKER, r.content)
+
+    def test_github_fails_closed(self):
+        for url in (
+            "https://example.test",
+            "http://example.blob.core.windows.net",
+            "https://githubusercontent.com.evil.test",
+        ):
+            with self.assertRaises(github.BuildError):
+                github._archive_to_file(url, io.BytesIO())
+        with patch.object(github, "_api", return_value={}):
+            with self.assertRaises(github.BuildError):
+                github.dispatch(DEFAULTS)
+            with self.assertRaises(github.BuildError):
+                github.status(RUN_ID)

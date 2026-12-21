@@ -1,0 +1,61 @@
+{% extends "admin/base_site.html" %}
+{% load static %}
+{% block extrastyle %}
+{{ block.super }}
+<link rel="stylesheet" href="{% static 'admin/css/forms.css' %}">
+<style>
+  #content {max-width: 1080px; margin:auto; width: calc(100% - 80px); box-sizing: border-box}
+  .intel-layout {display:grid; grid-template-columns:minmax(0, 1fr) 218px; gap:24px}
+  .intel-form .pair {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem 1.5rem; padding:18px; border:1px solid var(--hairline-color); border-top:0}
+  .intel-form label {display:block; font-weight:600; margin-bottom:7px}
+  .intel-form :is(input:not([type=submit]),select,textarea) {width:100%; box-sizing:border-box; font:inherit}
+  .intel-form :is(input:not([type=submit]),select) {height:38px}
+  .intel-form textarea {resize:vertical}
+  .intel-form .help {padding:4px 0; line-height:1.6}
+  .intel-form summary {cursor:pointer; color:var(--link-fg); padding-bottom:12px}
+  .intel-form td {overflow-wrap:anywhere}
+  .intel-form table {width:100%;table-layout:fixed}
+  .intel-form .submit-row {margin-top:8px}
+  .intel-aside .module {background:var(--darkened-bg)}
+  .intel-aside .info {padding:12px 15px; line-height:1.75; overflow-wrap:anywhere}
+  .intel-aside a {display:block; padding:10px 14px; border-bottom:1px solid var(--hairline-color)}
+  @media(max-width:900px) {#content {width:100%} .intel-layout {grid-template-columns:1fr}}
+  @media(max-width:620px) {.intel-form .pair {grid-template-columns:1fr}}
+</style>
+{% endblock %}
+{% block nav-breadcrumbs %}{% endblock %}
+{% block content %}
+<div class="intel-layout">
+<form method="post" class="intel-form" autocomplete="off">
+  {% csrf_token %}
+  {{ form.non_field_errors }}
+  {% for heading, fields in groups %}
+  <fieldset class="module">
+    <h2>{{ heading }}</h2>
+    <div class="pair">
+      {% for field in fields %}
+      <div>{{ field.label_tag }}{{ field }}{{ field.errors }}
+        {% if field.help_text %}<div class="help" id="{{ field.auto_id }}_helptext">{{ field.help_text }}</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </fieldset>
+  {% endfor %}
+  <details>
+    <summary>查看 {{ options|length }} 个可用设置及取值</summary>
+    <p>每行写一项 key=value，也可用英文分号分隔。强制设置优先于本地设置和默认设置。macOS 不支持移除壁纸。</p>
+    <table><thead><tr><th>配置键</th><th>允许值</th></tr></thead>
+    <tbody>{% for name, values in options %}<tr><td>{{ name }}</td><td>{{ values }}</td></tr>{% endfor %}</tbody></table>
+  </details>
+  <div class="submit-row"><input class="default" type="submit" value="加密并提交构建"></div>
+</form>
+<aside class="intel-aside">
+  <div class="module"><h2>构建目标</h2><div class="info">RustDesk 1.5.5<br>macOS · Intel x86_64<br>DMG · 本地临时签名<br>未经 Apple 公证</div></div>
+  <div class="module"><h2>配置与下载</h2><div class="info">使用自建服务时，请同时填写 ID 服务器、公钥和 API。请勿填写密码、令牌或私钥。<br><br>GitHub 接收加密配置。构建机会临时解密。生成的加密文件保留 7 天，请在本站登录下载。</div></div>
+  <div class="module"><h2>最近构建</h2>
+    {% for job in jobs %}<a href="{% url 'admin:intel_job' job.github_run_id %}">#{{ job.github_run_id }}</a>
+    {% empty %}<div class="info">尚无构建记录</div>{% endfor %}
+  </div>
+</aside>
+</div>
+{% endblock %}

@@ -1,0 +1,27 @@
+[Unit]
+Description=RDGen authenticated Intel Mac builder
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=rdgen
+Group=rdgen
+WorkingDirectory=/opt/rdgen
+Environment=DJANGO_SETTINGS_MODULE=rdgen.intel_settings
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/rdgen/intel.env
+StateDirectory=rdgen
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/rdgen/.venv/bin/gunicorn rdgen.wsgi:application --bind 127.0.0.1:8782 --workers 2 --threads 2 --timeout 240
+Restart=on-failure
+RestartSec=5
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

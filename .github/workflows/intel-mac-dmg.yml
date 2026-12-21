@@ -1,133 +1,56 @@
 name: Intel Mac DMG
-run-name: RustDesk 1.5.5 · macOS Intel (x86_64)
+run-name: RustDesk 1.5.5 · Intel Mac · encrypted
 
-# Manual build. Inputs, logs and artifacts in a public fork are public.
-# Never put a password, token, private key or server secret in these fields.
+# Only the authenticated RDGen site supplies this envelope. No plaintext fallback.
 "on":
   workflow_dispatch:
     inputs:
-      app_name:
-        description: 'Application name (ASCII letters and digits only)'
-        default: RustDesk
+      encrypted_request:
+        description: '仅供 RDGen 网站提交密文。请勿在此输入服务器、密码、密钥或普通 JSON。'
         type: string
         required: true
-      id_server:
-        description: 'Public ID host[:21116] (leave ALL server fields blank for stock settings)'
-        type: string
-      public_key:
-        description: 'Public key from id_ed25519.pub only (never a private key)'
-        type: string
-      api_server:
-        description: 'Public HTTPS API origin, e.g. https://console.example.com'
-        type: string
-      relay_server:
-        description: 'Optional public relay host[:21117] (blank uses the ID server announcement)'
-        type: string
-      direction:
-        description: '连接方向 · both 双向 / incoming 仅被控 / outgoing 仅主控'
-        type: choice
-        default: both
-        options: [both, incoming, outgoing]
-      language:
-        description: '默认语言 · keep 沿用原设置，zh-cn 简体中文'
-        type: choice
-        default: keep
-        options: [keep, zh-cn, zh-tw, en, ja, ko]
-      theme:
-        description: '默认主题 · system 跟随系统 / light 浅色 / dark 深色'
-        type: choice
-        default: keep
-        options: [keep, system, light, dark]
-      image_quality:
-        description: '主控端默认画质 · balanced 均衡 / best 高清 / low 优先响应'
-        type: choice
-        default: keep
-        options: [keep, balanced, best, low]
-      view_style:
-        description: '主控端默认缩放 · adaptive 自适应 / original 原始大小'
-        type: choice
-        default: keep
-        options: [keep, adaptive, original]
-      lan_discovery:
-        description: '默认允许局域网发现 · Y 允许 / N 禁止'
-        type: choice
-        default: keep
-        options: [keep, 'Y', 'N']
-      idle_minutes:
-        description: '被控端默认空闲断开时间（分钟）· 留空沿用原设置 / 0 关闭自动断开'
-        type: string
-      keyboard:
-        description: '被控端自定义权限 · 默认允许键盘鼠标（Y 允许 / N 禁止）'
-        type: choice
-        default: keep
-        options: [keep, 'Y', 'N']
-      clipboard:
-        description: '被控端自定义权限 · 默认允许剪贴板（Y 允许 / N 禁止）'
-        type: choice
-        default: keep
-        options: [keep, 'Y', 'N']
-      file_transfer:
-        description: '被控端自定义权限 · 默认允许文件传输（Y 允许 / N 禁止）'
-        type: choice
-        default: keep
-        options: [keep, 'Y', 'N']
-      audio:
-        description: '被控端自定义权限 · 默认允许音频（Y 允许 / N 禁止）'
-        type: choice
-        default: keep
-        options: [keep, 'Y', 'N']
-      default_settings:
-        description: '额外默认设置（可修改）· 例如 enable-abr=Y;show-remote-cursor=Y。公开参数，勿填密码'
-        type: string
-      override_settings:
-        description: '强制设置（优先）· 例如 enable-lan-discovery=N;theme=dark。Mac 不支持移除壁纸'
-        type: string
-
-# 自定义设置速查表 · RustDesk 1.5.5 / macOS
-# 在 default_settings 或 override_settings 中填写 key=value，多项用英文分号分隔。
-# 优先级为强制设置 > 本地已保存的设置 > 默认设置。某一项用文本指定时，下拉选 keep。
-# 只填公开参数。不要填密码、私钥或令牌。allow-remove-wallpaper 在 macOS 上会提示并忽略。
-#
-# 界面和主控端
-#   lang=zh-cn/zh-tw/en/ja/ko     theme=system/light/dark
-#   image-quality=balanced/best/low     view-style=adaptive/original
-#   codec-preference=auto/vp8/vp9/av1/h264/h265
-#   其余开关用 Y 或 N。画质和缩放等是新连接的显示偏好，已有设备可能另存了偏好。
-#   enable-open-new-connections-in-tabs   enable-confirm-closing-tabs
-#   keep-awake-during-outgoing-sessions   allow-sync-clipboard-between-sessions
-#   show-remote-cursor   show-quality-monitor   follow-remote-cursor   follow-remote-window
-#   disable-audio   disable-clipboard   enable-file-copy-paste
-#
-# 被控端
-#   access-mode=view 仅查看。以下单项权限适用于 access-mode=custom。
-#   enable-keyboard   enable-clipboard   enable-file-transfer   enable-audio
-#   enable-record-session   enable-camera   enable-remote-restart   enable-terminal   enable-tunnel
-#   其他开关同样用 Y 或 N。
-#   enable-lan-discovery   keep-awake-during-incoming-sessions   allow-only-conn-window-open
-#   enable-abr   enable-hwcodec   allow-auto-disconnect
-#   空闲 15 分钟断开示例  allow-auto-disconnect=Y;auto-disconnect-timeout=15
 
 permissions:
   contents: read
 
 jobs:
   bridge:
+    if: github.ref == 'refs/heads/master' && startsWith(inputs.encrypted_request, 'v1.')
     uses: ./.github/workflows/bridge.yml
     with:
       version: '1.5.5'
 
   intel:
-    name: Build and verify Intel DMG
+    name: Build and encrypt Intel DMG
     needs: bridge
     runs-on: macos-26-intel
+    environment: rdgen-intel
     timeout-minutes: 350
     defaults:
       run:
         shell: bash
     env:
-      APP_NAME: ${{ inputs.app_name }}
       VCPKG_BINARY_SOURCES: clear
     steps:
+      - name: Check out encryption tools from this workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: rdgen-tools
+          sparse-checkout: rdgenerator/secure
+          persist-credentials: false
+
+      - name: Stage trusted tools outside the source tree
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/rdgen-intel"
+          cp rdgen-tools/rdgenerator/secure/{runner.mjs,client.py,package.sh} "$RUNNER_TEMP/rdgen-intel/"
+
+      - name: Authenticate request and derive keys for this job
+        env:
+          RDGEN_BUILD_KEY: ${{ secrets.RDGEN_BUILD_KEY }}
+        run: node "$RUNNER_TEMP/rdgen-intel/runner.mjs" unlock
+
       - name: Checkout RustDesk 1.5.5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -135,165 +58,6 @@ jobs:
           ref: c8fcee54fa301850cbe22190e0c2dc38ba4f67bf
           submodules: recursive
           persist-credentials: false
-
-      - name: Configure app, servers and client preferences
-        env:
-          ID_SERVER: ${{ inputs.id_server }}
-          PUBLIC_KEY: ${{ inputs.public_key }}
-          API_SERVER: ${{ inputs.api_server }}
-          RELAY_SERVER: ${{ inputs.relay_server }}
-          DIRECTION: ${{ inputs.direction }}
-          LANGUAGE_CHOICE: ${{ inputs.language }}
-          THEME: ${{ inputs.theme }}
-          IMAGE_QUALITY: ${{ inputs.image_quality }}
-          VIEW_STYLE: ${{ inputs.view_style }}
-          LAN_DISCOVERY: ${{ inputs.lan_discovery }}
-          IDLE_MINUTES: ${{ inputs.idle_minutes }}
-          KEYBOARD: ${{ inputs.keyboard }}
-          CLIPBOARD: ${{ inputs.clipboard }}
-          FILE_TRANSFER: ${{ inputs.file_transfer }}
-          AUDIO: ${{ inputs.audio }}
-          DEFAULT_INPUT: ${{ inputs.default_settings }}
-          OVERRIDE_INPUT: ${{ inputs.override_settings }}
-        run: |
-          python3 - <<'PY'
-          import base64, json, os, re
-          from pathlib import Path
-
-          app = os.environ["APP_NAME"]
-          if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,39}", app):
-              raise SystemExit("Use a name like RemoteMac (letters and digits, no spaces).")
-
-          def endpoint(value, port):
-              host, sep, number = value.partition(":")
-              if not re.fullmatch(r"[a-zA-Z0-9.-]+", host) or any(
-                  not part or part.startswith("-") or part.endswith("-") for part in host.split(".")
-              ):
-                  raise SystemExit("Use a DNS name or IPv4 address without a URL scheme.")
-              if sep and (not re.fullmatch(r"[0-9]{1,5}", number) or not 1 <= int(number) <= 65535):
-                  raise SystemExit("Invalid TCP port.")
-              return value if sep or port is None else f"{host}:{port}"
-
-          def replace(path, before, after):
-              path = Path(path)
-              src = path.read_text()
-              if before not in src:
-                  raise SystemExit(f"Unexpected RustDesk source layout in {path}")
-              path.write_text(src.replace(before, after))
-
-          cfg = "libs/hbb_common/src/config.rs"
-          defaults = {}
-          host, key, api, relay = (os.environ[k].strip() for k in
-                                  ("ID_SERVER", "PUBLIC_KEY", "API_SERVER", "RELAY_SERVER"))
-          if any([host, key, api, relay]):
-              if not host or not key or not api.startswith("https://"):
-                  raise SystemExit("Supply ID server, public key and HTTPS API together, or leave all blank.")
-              if not re.fullmatch(r"[a-zA-Z0-9+/]{43}=", key) or len(base64.b64decode(key, validate=True)) != 32:
-                  raise SystemExit("Expected the Base64 public key from id_ed25519.pub.")
-              api = api.rstrip("/")
-              endpoint(api[len("https://"):], None)
-              defaults = {"custom-rendezvous-server": endpoint(host, 21116),
-                          "key": key, "api-server": api}
-              if relay:
-                  defaults["relay-server"] = endpoint(relay, 21117)
-
-          # Match RustDesk 1.5.5 libs/base/src/config/keys.rs. The public form
-          # accepts only the enumerated settings below, never passwords or code.
-          maps = {"DEFAULT_SETTINGS": defaults}
-          direction = os.environ.get("DIRECTION") or "both"
-          if direction not in ("both", "incoming", "outgoing"):
-              raise SystemExit("Invalid direction.")
-          if direction != "both":
-              maps["HARD_SETTINGS"] = {"conn-type": direction}
-
-          options = {}
-          def allow(group, names, values="Y N"):
-              for name in names.split():
-                  options[name.replace("_", "-")] = (group, name, values.split())
-
-          allow("LOCAL_", "theme", "system light dark")
-          allow("LOCAL_", "lang", "zh-cn zh-tw en ja ko")
-          allow("LOCAL_", "enable-open-new-connections-in-tabs enable-confirm-closing-tabs "
-                          "keep-awake-during-outgoing-sessions allow-sync-clipboard-between-sessions")
-          allow("DISPLAY_", "image_quality", "best balanced low")
-          allow("DISPLAY_", "view_style", "original adaptive")
-          allow("DISPLAY_", "codec-preference", "auto vp8 vp9 av1 h264 h265")
-          allow("DISPLAY_", "show_remote_cursor show_quality_monitor disable_audio disable_clipboard "
-                            "follow_remote_cursor follow_remote_window enable-file-copy-paste")
-          allow("", "enable-lan-discovery allow-auto-disconnect keep-awake-during-incoming-sessions "
-                    "enable-abr enable-hwcodec enable-keyboard enable-clipboard enable-file-transfer "
-                    "enable-audio enable-record-session enable-camera enable-remote-restart "
-                    "enable-terminal enable-tunnel allow-only-conn-window-open")
-          allow("", "access-mode", "custom view")
-          allow("", "auto-disconnect-timeout", "minutes")
-
-          def put(mode, key, value):
-              key = key.strip().replace("_", "-")
-              value = value.strip()
-              if key == "allow-remove-wallpaper" and value in ("Y", "N"):
-                  print("::warning::RustDesk 1.5.5 does not remove wallpaper on macOS. Ignoring allow-remove-wallpaper.")
-                  return
-              if key not in options:
-                  raise SystemExit("Unknown or unsupported option. Check the allow() list in the workflow. Use public settings only.")
-              group, name, choices = options[key]
-              if choices == ["minutes"]:
-                  if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 65535:
-                      raise SystemExit("Use 1 to 65535 minutes.")
-              elif value not in choices:
-                  raise SystemExit(f"Invalid {key}. Choose from {', '.join(choices)}.")
-              target = maps.setdefault(f"{mode}_{group}SETTINGS", {})
-              if name in target and target[name] != value:
-                  raise SystemExit(f"Conflicting {mode} values for {key}. Leave the dropdown at keep to use the text field.")
-              target[name] = value
-
-          for field, key in {
-              "LANGUAGE_CHOICE": "lang", "THEME": "theme", "IMAGE_QUALITY": "image-quality",
-              "VIEW_STYLE": "view-style", "LAN_DISCOVERY": "enable-lan-discovery",
-              "KEYBOARD": "enable-keyboard", "CLIPBOARD": "enable-clipboard",
-              "FILE_TRANSFER": "enable-file-transfer", "AUDIO": "enable-audio",
-          }.items():
-              value = os.environ.get(field, "")
-              if value and value != "keep":
-                  put("DEFAULT", key, value)
-          idle = os.environ.get("IDLE_MINUTES", "").strip()
-          if idle:
-              put("DEFAULT", "allow-auto-disconnect", "N" if idle == "0" else "Y")
-              if idle != "0":
-                  put("DEFAULT", "auto-disconnect-timeout", idle)
-
-          for mode, field in [("DEFAULT", "DEFAULT_INPUT"), ("OVERWRITE", "OVERRIDE_INPUT")]:
-              for item in re.split(r"[;\r\n]+", os.environ.get(field, "")):
-                  if item.strip():
-                      key, sep, value = item.partition("=")
-                      if not sep:
-                          raise SystemExit("Expected key=value pairs separated by semicolons.")
-                      put(mode, key, value)
-
-          for table, settings_map in maps.items():
-              if not settings_map:
-                  continue
-              entries = ", ".join(f'("{k}".to_owned(), {json.dumps(v)}.to_owned())'
-                                  for k, v in settings_map.items())
-              prefix = f"pub static ref {table}: RwLock<HashMap<String, String>> = "
-              replace(cfg, prefix + "Default::default();",
-                      prefix + "RwLock::new(HashMap::from([" + entries + "]));")
-              print(f"{table} keys: {', '.join(settings_map)}")
-
-          if app != "RustDesk":
-              bundle = "com." + app.lower() + ".app"
-              replace(cfg, 'APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());',
-                      f'APP_NAME: RwLock<String> = RwLock::new("{app}".to_owned());')
-              settings = "flutter/macos/Runner/Configs/AppInfo.xcconfig"
-              replace(settings, "PRODUCT_NAME = RustDesk", "PRODUCT_NAME = " + app)
-              replace(settings, "com.carriez.flutterHbb", bundle)
-              project = "flutter/macos/Runner.xcodeproj/"
-              replace(project + "project.pbxproj", "com.carriez.rustdesk", bundle)
-              for path in [project + "project.pbxproj", project + "xcshareddata/xcschemes/Runner.xcscheme", "build.py"]:
-                  replace(path, "RustDesk.app", app + ".app")
-              plist = "flutter/macos/Runner/Info.plist"
-              replace(plist, "com.carriez.rustdesk", bundle)
-              replace(plist, "<string>rustdesk</string>", f"<string>{app.lower()}</string>")
-          PY
 
       - name: Check Intel host and install NASM 2.16.03
         run: |
@@ -337,44 +101,23 @@ jobs:
           vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
           doNotCache: true
 
-      - name: Build native dependencies and client
+      - name: Build native dependencies before applying settings
         run: |
           "$VCPKG_ROOT/vcpkg" install --triplet=x64-osx --x-install-root="$VCPKG_ROOT/installed"
-          python3 build.py --flutter --hwcodec --unix-file-copy-paste
 
-      - name: Check architecture, ad-hoc sign and verify disk image
-        id: image
-        run: |
-          app="flutter/build/macos/Build/Products/Release/$APP_NAME.app"
-          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
-          for binary in "$app/Contents/MacOS/$exe" "$app/Contents/MacOS/service"; do
-            test -x "$binary"
-            lipo "$binary" -verify_arch x86_64
-          done
-          codesign --force --sign - "$app/Contents/MacOS/service"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          stage="$(mktemp -d "$RUNNER_TEMP/dmg.XXXXXX")"
-          ditto "$app" "$stage/$APP_NAME.app"
-          ln -s /Applications "$stage/Applications"
-          image="$APP_NAME-1.5.5-x86_64.dmg"
-          hdiutil create -volname "$APP_NAME" -srcfolder "$stage" -fs HFS+ -format UDZO "$image"
-          hdiutil verify "$image"
-          echo "file=$image" >> "$GITHUB_OUTPUT"
-          shasum -a 256 "$image" >> "$GITHUB_STEP_SUMMARY"
+      - name: Configure, build, verify and encrypt the installer
+        run: node "$RUNNER_TEMP/rdgen-intel/runner.mjs" build
 
-      - name: Upload the DMG directly
-        id: upload
+      - name: Upload only the authenticated ciphertext
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          path: ${{ steps.image.outputs.file }}
-          archive: false
+          name: intel-dmg-sealed
+          path: ${{ runner.temp }}/rdgen-intel/installer.dmg.enc
+          archive: true
+          compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
-      - name: Show download link
-        env:
-          DOWNLOAD_URL: ${{ steps.upload.outputs.artifact-url }}
-        run: |
-          echo "### [Download Intel DMG]($DOWNLOAD_URL)" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Ad-hoc signed for testing. No Apple notarization.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove job keys and temporary packaging files
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/rdgen-intel"

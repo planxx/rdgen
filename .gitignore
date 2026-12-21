@@ -5,3 +5,11 @@ gunicorn.conf
 *.zip
 *.png
 *.zip
+.env
+.env.*
+*.sqlite3*
+intel-static/
+*.dmg
+*.dmg.enc
+*.key
+*.pem
