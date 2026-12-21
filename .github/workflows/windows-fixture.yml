@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   check:
+    if: "!contains(github.event.head_commit.message, '[msi-only]')"
     runs-on: windows-2022
     timeout-minutes: 22
     env:
@@ -81,3 +82,82 @@ jobs:
           finally:
               print("Fixture MSI:", portable.msi())
           PY
+
+  msi:
+    if: "contains(github.event.head_commit.message, '[msi-only]')"
+    runs-on: windows-2022
+    timeout-minutes: 22
+    env:
+      PYTHONUTF8: '1'
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+      FLUTTER_SDK: '3.24.5'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: tools
+          sparse-checkout: rdgenerator/secure
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rustdesk/rustdesk
+          ref: c8fcee54fa301850cbe22190e0c2dc38ba4f67bf
+          path: source
+          sparse-checkout: |
+            res
+            flutter/windows
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57
+      - name: Create a no-op x64 console fixture
+        working-directory: source
+        shell: pwsh
+        run: |
+          $release = 'flutter/build/windows/x64/runner/Release'
+          New-Item -ItemType Directory -Force -Path $release | Out-Null
+          'public class Demo { public static void Main(){System.Console.WriteLine("2026-01-01 12:34");} }' | Set-Content -Encoding ascii demo.cs
+          & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /target:exe /out:"$release/DemoClient.exe" demo.cs
+          if ($LASTEXITCODE -ne 0) { throw "Fixture compilation failed" }
+      - name: Generate a non-executable data file and build the WiX test MSI
+        working-directory: source
+        shell: bash
+        env:
+          APP_NAME: DemoClient
+        run: |
+          python -I - <<'PY'
+          from pathlib import Path
+          import os, sys
+          sys.path.insert(0, str(Path("../tools/rdgenerator/secure").resolve()))
+          import portable
+          Path("flutter/build/windows/x64/runner/Release/synthetic.bin").write_bytes(os.urandom(25*1024*1024))
+          output = portable.msi()
+          print("Fixture generated:", output)
+          PY
+      - name: Inspect publicly generated fixture header
+        shell: bash
+        working-directory: source
+        run: |
+          python -I - <<'PY'
+          from pathlib import Path
+          import struct
+          p = next(Path('res/msi/Package/bin').glob('*/Release/en-us/Package.msi'))
+          b = p.read_bytes()
+          u = lambda off: struct.unpack_from("<I", b, off)[0]
+          unit = 1 << struct.unpack_from("<H", b, 30)[0]
+          print('CFB bytes, sector, remainder, threshold:', len(b),unit,len(b)%unit,u(56))
+          print('Tail 8 bytes:', b[-8:].hex())
+          print('FAT count, miniFAT count, DIFAT count:',u(44),u(64),u(72))
+          print('CLSID:', b[(1+u(48))*unit+80:(1+u(48))*unit+96].hex())
+          PY
+      - name: Read the installer database and architecture without executing the MSI
+        shell: pwsh
+        working-directory: source
+        run: |
+          $path = (Get-Item res/msi/Package/bin/*/Release/en-us/Package.msi).FullName
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.OpenDatabase($path, 0)
+          $summary = $db.SummaryInformation(0)
+          $arch = $summary.Property(7)
+          Write-Host "Windows Installer template = $arch"
+          if ($arch -notmatch '^x64;') { throw 'Expected an x64 package' }
