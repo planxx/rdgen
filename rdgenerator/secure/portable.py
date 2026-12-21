@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -142,6 +143,48 @@ def verify_elf(stream, machine):
         raise ValueError("Wrong ELF architecture")
 
 
+# Scope failover to the disposable Android build. This also covers Flutter's
+# included Gradle project, which declares its own settings-level repositories.
+CENTRAL_MIRROR = '''import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+def routeCentral = { repos ->
+    repos.withType(MavenArtifactRepository).all { repo ->
+        if (repo.url?.toString()?.replaceAll('/+$', '') in
+                ['https://repo.maven.apache.org/maven2', 'https://repo1.maven.org/maven2']) {
+            repo.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+        }
+    }
+}
+gradle.beforeSettings { settings ->
+    routeCentral(settings.pluginManagement.repositories)
+    routeCentral(settings.dependencyResolutionManagement.repositories)
+}
+gradle.allprojects { project ->
+    routeCentral(project.buildscript.repositories)
+    routeCentral(project.repositories)
+}
+'''
+
+
+def flutter_apk(platform):
+    command = ['flutter', 'build', 'apk', '--release', '--target-platform', platform, '--split-per-abi']
+    with tempfile.TemporaryDirectory(prefix='apk-gradle-') as home, tempfile.TemporaryFile() as log:
+        env = dict(os.environ, GRADLE_USER_HOME=home)
+        result = subprocess.run(command, cwd='flutter', env=env, check=False, stdout=log, stderr=subprocess.STDOUT)
+        if not result.returncode:
+            return
+        # Keep private logs off the CI console. Retry only a Maven Central 429.
+        log.seek(max(0, log.tell() - 524288))
+        if not re.search(
+            rb'https://(?:repo\.maven\.apache\.org|repo1\.maven\.org)/maven2/[^\r\n]*status code 429\b',
+            log.read(),
+        ):
+            result.check_returncode()
+        init = Path(home) / 'init.d'
+        init.mkdir(exist_ok=True)
+        (init / 'central.gradle').write_text(CENTRAL_MIRROR, encoding='utf-8')
+        subprocess.run(command, cwd='flutter', env=env, check=True)
+
+
 def android(target):
     abi, triple, runtime, script, flutter, machine = ANDROID[target]
     app = Path("flutter/android/app")
@@ -174,9 +217,7 @@ def android(target):
     libs.mkdir(parents=True, exist_ok=True)
     shutil.copy2(Path("target") / triple / "release/liblibrustdesk.so", libs / "librustdesk.so")
     shutil.copy2(sysroot / "usr/lib" / runtime / "libc++_shared.so", libs)
-    call(
-        "flutter", "build", "apk", "--release", "--target-platform", flutter, "--split-per-abi", cwd="flutter"
-    )
+    flutter_apk(flutter)
     apk = Path(f"flutter/build/app/outputs/flutter-apk/app-{abi}-release.apk")
     with zipfile.ZipFile(apk) as package:
         if package.testzip() or "AndroidManifest.xml" not in package.namelist():

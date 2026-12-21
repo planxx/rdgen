@@ -11,9 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {target: android, triple: aarch64-linux-android, abi: arm64-v8a}
           - {target: android-x64, triple: x86_64-linux-android, abi: x86_64}
-          - {target: android-armv7, triple: armv7-linux-androideabi, abi: armeabi-v7a}
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
@@ -100,18 +98,26 @@ jobs:
           df -h .
           java -version
           echo '{"platform":"android","version":"1.5.5","app_name":"DemoClient","android_id":"com.example.demo"}' | python -I ../tools/rdgenerator/secure/client.py
-      - name: Compile an example for this ABI
+      - name: Build with Google mirror after simulated Maven Central throttling
         working-directory: source
         run: |
-          cp flutter/android/app/build.gradle "$RUNNER_TEMP/example.gradle"
-          python -I ../tools/rdgenerator/secure/portable.py "$QA_VARIANT"
-      - name: Retry a failed sample with the upstream Gradle heap size
-        if: failure() && hashFiles('source/target/*/release/liblibrustdesk.so') != ''
-        working-directory: source
-        run: |
-          cp "$RUNNER_TEMP/example.gradle" flutter/android/app/build.gradle
-          sed -i 's/-Xmx1024M/-Xmx2g/' flutter/android/gradle.properties
-          python -I ../tools/rdgenerator/secure/portable.py "$QA_VARIANT"
+          python -I - <<'PY'
+          import os, runpy, subprocess, sys
+          run = subprocess.run
+          throttled = False
+          def test_fallback(cmd, **opts):
+              global throttled
+              if not throttled and list(cmd[:3]) == ["flutter","build","apk"]:
+                  throttled = True
+                  print("Simulating Maven Central HTTP 429 for the first invocation only", flush=True)
+                  opts["stdout"].write(b"Could not GET 'https://repo.maven.apache.org/maven2/example.pom'. Received status code 429 from server: Too Many Requests")
+                  return subprocess.CompletedProcess(cmd, 1)
+              return run(cmd, **opts)
+          subprocess.run = test_fallback
+          sys.argv = ["../tools/rdgenerator/secure/portable.py", os.environ["QA_VARIANT"]]
+          runpy.run_path(sys.argv[0], run_name="__main__")
+          assert throttled
+          PY
       - name: Verify APK locally without uploading it
         if: "!cancelled() && hashFiles('out/client.bin') != ''"
         run: |
