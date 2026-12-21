@@ -241,7 +241,8 @@ jobs:
           toolchain: ${{ runner.os == 'macOS' && '1.81' || '1.75' }}
           components: rustfmt
 
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+      # Use Windows tar.exe if Git for Windows does not include unzip.
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
         if: env.RDGEN_TARGET != 'windows-x86' && env.RDGEN_TARGET != 'linux-arm64'
         with:
           channel: stable
