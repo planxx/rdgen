@@ -1,4 +1,4 @@
-"""Only dispatch the Intel workflow. GitHub receives no plaintext client preferences."""
+"""Only dispatch the sealed workflow. GitHub receives no plaintext client preferences."""
 
 import tempfile
 import zipfile
@@ -12,8 +12,8 @@ from django.conf import settings
 from .seal import MAX_IMAGE, open_image, seal_request
 
 WORKFLOW = "intel-mac-dmg.yml"
-ARTIFACT = "intel-dmg-sealed"
-PAYLOAD = "installer.dmg.enc"
+ARTIFACT = "client-sealed-macos"
+PAYLOAD = "installer.enc"
 MAX_ARCHIVE = MAX_IMAGE + 1024 * 1024
 
 
@@ -45,8 +45,8 @@ def _api(method, path, *, payload=None, redirect=False):
         ) from None
 
 
-def dispatch(fields):
-    request_id, sealed = seal_request(fields, settings.RDGEN_BUILD_KEY, settings.RDGEN_REPO)
+def dispatch(fields, artwork=None):
+    request_id, sealed = seal_request(fields, settings.RDGEN_BUILD_KEY, settings.RDGEN_REPO, artwork)
     data = _api(
         "POST",
         f"workflows/{WORKFLOW}/dispatches",
@@ -95,12 +95,26 @@ def _archive_to_file(url, out):
     out.seek(0)
 
 
-def download(job):
-    run_id = job.github_run_id
-    if status(run_id) != "success":
-        raise BuildError("此任务尚未成功完成。")
+def available(run_id):
     artifacts = _api("GET", f"runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
-    matches = [a for a in artifacts if a.get("name") == ARTIFACT and not a.get("expired")]
+    return {a.get("name") for a in artifacts if not a.get("expired")}
+
+
+def download(job, variant=None):
+    run_id = job.github_run_id
+    old = job.status == "intel-sealed-v1"
+    chosen = "macos" if old else job.status.split(":")[1]
+    target = variant or chosen
+    dual = not old and chosen == "macos"
+    if target != chosen and not (dual and target == "macos-arm64"):
+        raise BuildError("此构建未选择这个平台。")
+    if status(run_id) != "success" and not dual:
+        raise BuildError("此任务尚未成功完成。")
+    name, filename = (
+        ("intel-dmg-sealed", "installer.dmg.enc") if old else ("client-sealed-" + target, PAYLOAD)
+    )
+    artifacts = _api("GET", f"runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
+    matches = [a for a in artifacts if a.get("name") == name and not a.get("expired")]
     if len(matches) != 1 or type(matches[0].get("id")) is not int:
         raise BuildError("加密安装包不存在或已过期。请检查 GitHub 任务。")
     url = _api("GET", f"artifacts/{matches[0]['id']}/zip", redirect=True)
@@ -108,9 +122,9 @@ def download(job):
         with tempfile.TemporaryFile() as archive:
             _archive_to_file(url, archive)
             with zipfile.ZipFile(archive) as zf:
-                if zf.namelist() != [PAYLOAD]:
+                if zf.namelist() != [filename]:
                     raise BuildError("压缩包内容不符合预期。")
-                member = zf.getinfo(PAYLOAD)
+                member = zf.getinfo(filename)
                 if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                     raise BuildError("不支持的压缩格式。")
                 with zf.open(member) as stream:
@@ -121,6 +135,7 @@ def download(job):
                         settings.RDGEN_REPO,
                         job.uuid,
                         run_id,
+                        target,
                     )
     except (
         InvalidTag,

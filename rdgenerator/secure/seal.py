@@ -1,4 +1,4 @@
-"""Authenticated requests to the Intel job and authenticated DMGs back to Django."""
+"""Authenticated requests to the platform job and authenticated packages back to Django."""
 
 import base64
 import json
@@ -26,9 +26,11 @@ def _material(secret, repo, salt, purpose):
     return key, domain
 
 
-def seal_request(fields, secret, repo):
+def seal_request(fields, secret, repo, artwork=None):
     validate(fields)
-    doc = json.dumps({"issued": int(time.time()), "fields": fields}, separators=(",", ":")).encode()
+    doc = json.dumps(
+        {"issued": int(time.time()), "fields": fields, "art": artwork}, separators=(",", ":")
+    ).encode()
     if len(doc) > CONFIG_SIZE:
         raise ValueError("配置过长，请缩短高级设置。")
     salt, nonce = os.urandom(32), os.urandom(12)
@@ -38,11 +40,16 @@ def seal_request(fields, secret, repo):
     return salt.hex(), "v1." + value
 
 
-def open_image(stream, size, secret, repo, request_id, run_id):
+def open_image(stream, size, secret, repo, request_id, run_id, target="macos"):
     """Verify before returning anything to the browser. Never publish a partial result."""
     if not 28 < size <= MAX_IMAGE + 28 or not re.fullmatch(r"[1-9][0-9]{0,18}", str(run_id)):
         raise ValueError("Unexpected DMG envelope")
-    key, domain = _material(secret, repo, bytes.fromhex(request_id), f"dmg/{run_id}")
+    key, domain = _material(
+        secret,
+        repo,
+        bytes.fromhex(request_id),
+        f"dmg/{run_id}" if target == "macos" else f"package/{target}/{run_id}",
+    )
     nonce = stream.read(12)
     if len(nonce) != 12:
         raise ValueError("Incomplete envelope")

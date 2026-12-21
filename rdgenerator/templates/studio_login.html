@@ -1,0 +1,19 @@
+{% extends "studio_base.html" %}{% load static %}
+{% block content %}
+<div class="login-shell">
+  <div class="login-grid">
+    <div class="art">{% if branded %}<img src="{% static 'studio/mark.webp' %}" alt="">{% else %}<strong>RDGen</strong>{% endif %}</div>
+    <form method="post" id="login-form" action="{{ app_path }}">
+      {% csrf_token %}
+      {% if branded %}<img class="login-brand" src="{% static 'studio/wordmark.webp' %}" alt="站点标志">{% endif %}
+      <h1>登录 RDGen</h1>
+      {% if user.is_authenticated %}<p class="alert">当前账户无管理权限，请使用管理员账号登录。</p>{% endif %}
+      {{ form.non_field_errors }}
+      <div class="setting"><label for="{{ form.username.id_for_label }}">用户名</label>{{ form.username }}{{ form.username.errors }}</div>
+      <div class="setting"><label for="{{ form.password.id_for_label }}">密码</label>{{ form.password }}{{ form.password.errors }}</div>
+      <input type="hidden" name="next" value="{{ next }}">
+      <button class="submit" type="submit">登录</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

@@ -14,7 +14,35 @@ const cipherName = 'aes-256-gcm';
 const tagOptions = { authTagLength: 16 };
 const domain = purpose => Buffer.from('rdgen/intel/v1/' + env.GITHUB_REPOSITORY.toLowerCase() + '/' + purpose);
 const requestAAD = domain('request');
-const resultAAD = domain('dmg/' + env.GITHUB_RUN_ID);
+const versions = new Map(Object.entries({
+  "1.5.5": "c8fcee54fa301850cbe22190e0c2dc38ba4f67bf",
+  "1.5.4": "244a2dc3e66453747902824b618f5a73dfd17d80",
+  "1.5.3": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+  "1.5.1": "23e5bb471a040d62f0a6ad52591fb30784265b73",
+  "1.5.0": "fada664df7a294d1d1a9ca3e7cd3637069122f17",
+  "master": "51e32937abebe71d2c797188e14c411c8791a03b"
+}));
+const systems = new Map([
+  ['macos','macos-26-intel'], ['macos-arm64','macos-26'],
+  ['windows','windows-2022'], ['windows-x86','windows-2022'],
+  ['linux','ubuntu-22.04'], ['android','ubuntu-24.04'],
+]);
+function choices(doc) {
+  const selected = doc.fields.platform ?? 'macos';
+  if (selected === 'macos-arm64') throw Error();
+  return selected === 'macos' ? ['macos','macos-arm64'] : [selected];
+}
+function plan(doc, platform) {
+  if (!choices(doc).includes(platform)) throw Error();
+  const version = doc.fields.version ?? '1.5.5';
+  const ref = versions.get(version), os = systems.get(platform);
+  if (!ref || !os) throw Error();
+  const modern = platform === 'macos-arm64' && !['1.5.0','1.5.1'].includes(version);
+  return {platform, ref, os, flutter:modern ? '3.44.9' : '3.24.5', bridge:modern ? '3.44.9' : '3.22.3'};
+}
+function resultDomain(target) {
+  return domain((target === 'macos' ? 'dmg/' : 'package/' + target + '/') + env.GITHUB_RUN_ID);
+}
 
 function requestBytes() {
   const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
@@ -34,23 +62,62 @@ function unpack(bytes, key) {
   const doc = JSON.parse(Buffer.concat([dec.update(bytes.subarray(44, -16)), dec.final()]).toString('utf8'));
   const age = Date.now()/1000 - doc.issued;
   if (!Number.isSafeInteger(doc.issued) || age < -300 || age > 21600) throw Error();
-  return doc.fields;
+  return doc;
 }
 
-function unlock() {
+function unlock(planning) {
   if (!/^[a-fA-F0-9]{64}$/.test(env.RDGEN_BUILD_KEY || '')) throw Error();
   const master = Buffer.from(env.RDGEN_BUILD_KEY, 'hex');
   delete env.RDGEN_BUILD_KEY;
   const bytes = requestBytes();
   const derive = aad => Buffer.from(hkdfSync('sha256', master, bytes.subarray(0, 32), aad, 32));
-  const keys = Buffer.concat([derive(requestAAD), derive(resultAAD)]);
+  const requestKey = derive(requestAAD);
+  const doc = unpack(bytes, requestKey);
+  if (planning) {
+    const include = choices(doc).map(p => plan(doc,p));
+    const route = {platform: include[0].platform, ref: include[0].ref, matrix:JSON.stringify({include})};
+    for (const [key, value] of Object.entries(route)) appendFileSync(env.GITHUB_OUTPUT, key+'='+value+'\n');
+  } else {
+    const job = plan(doc,env.RDGEN_TARGET);
+    if (job.ref !== env.RDGEN_REF) throw Error();
+    const keys = Buffer.concat([requestKey, derive(resultDomain(job.platform))]);
+    writeFileSync(keysPath, keys, { mode: 0o600, flag: 'wx' });
+    keys.fill(0);
+  }
   master.fill(0);
-  unpack(bytes, keys.subarray(0, 32));
-  writeFileSync(keysPath, keys, { mode: 0o600, flag: 'wx' });
-  keys.fill(0);
+  requestKey.fill(0);
 }
 
-async function sealImage(source, output, key) {
+async function artwork(art, dir) {
+  if (!art) return;
+  const url = new URL(art.url);
+  if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+      url.pathname !== '/build-assets/' || url.search || url.hash ||
+      !/^[a-f0-9]{64}$/.test(art.key) || !/^[a-f0-9]{64}$/.test(art.token)) throw Error();
+  const r = await fetch(url, {redirect:'error', signal:AbortSignal.timeout(60000),
+    headers:{Authorization: 'Bearer '+art.token}});
+  if (!r.ok) throw Error();
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of r.body) {
+    size += chunk.length;
+    if (size > 6000000) throw Error();
+    chunks.push(chunk);
+  }
+  const data = Buffer.concat(chunks);
+  const dec = createDecipheriv(cipherName, Buffer.from(art.key,'hex'), data.subarray(0,12), tagOptions);
+  dec.setAAD(Buffer.from('rdgen/art/v1'));
+  dec.setAuthTag(data.subarray(-16));
+  const images = JSON.parse(Buffer.concat([dec.update(data.subarray(12,-16)),dec.final()]).toString());
+  for (const [name,b64] of Object.entries(images)) {
+    if (!['icon','logo'].includes(name)) throw Error();
+    const png = Buffer.from(b64,'base64');
+    if (!png.length || png.length > 2097152) throw Error();
+    writeFileSync(join(dir,name+'.png'),png,{mode:0o600,flag:'wx'});
+  }
+}
+
+async function sealImage(source, output, key, resultAAD) {
   const size = statSync(source).size;
   if (size <= 0 || size > 512 * 1024 * 1024) throw Error();
   const nonce = randomBytes(12);
@@ -76,29 +143,42 @@ async function build() {
   const keys = readFileSync(keysPath);
   rmSync(keysPath);
   if (keys.length !== 64) throw Error();
-  const fields = unpack(requestBytes(), keys.subarray(0, 32));
-  stage = 'client configuration';
-  run('python3', ['-I', tool('client.py')], JSON.stringify(fields));
+  const doc = unpack(requestBytes(), keys.subarray(0, 32));
+  const {platform,ref} = plan(doc,env.RDGEN_TARGET);
+  if (platform !== env.RDGEN_TARGET || ref !== env.RDGEN_REF) throw Error();
   const privateDir = tool('private');
   mkdirSync(privateDir, {mode: 0o700});
-  const opts = { APP_NAME: fields.app_name, PRIVATE_DIR: privateDir };
+  stage = 'encrypted brand images';
+  await artwork(doc.art,privateDir);
+  stage = 'client configuration';
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  run(python, ['-I', tool('client.py')], JSON.stringify({...doc.fields, platform}));
+  const opts = { APP_NAME: doc.fields.app_name || 'RustDesk', PRIVATE_DIR: privateDir };
   stage = 'RustDesk compilation';
-  console.log('Building the configured Intel client. Detailed compiler output stays off the public log.');
-  run('python3', ['build.py', '--flutter', '--hwcodec', '--unix-file-copy-paste']);
-  stage = 'architecture check, ad-hoc signing or disk image verification';
-  run('/bin/bash', [tool('package.sh')], undefined, opts);
+  console.log('Building client. Detailed compiler output stays off the public log.');
+  let filename = 'client.bin';
+  if (platform.startsWith('macos')) {
+    run(python, ['build.py', '--flutter', '--hwcodec', '--unix-file-copy-paste']);
+    stage = 'architecture check, ad-hoc signing or disk image verification';
+    run('/bin/bash', [tool('package.sh')], undefined, opts);
+    filename = 'client.dmg';
+  } else {
+    stage = 'native compilation and installer verification';
+    run(python,['-I',tool('portable.py'),platform],undefined,opts);
+  }
   stage = 'installer encryption';
-  await sealImage(join(privateDir, 'client.dmg'), tool('installer.dmg.enc'), keys.subarray(32));
+  await sealImage(join(privateDir, filename), tool('installer.enc'), keys.subarray(32),resultDomain(platform));
   keys.fill(0);
 }
 
 try {
   process.umask(0o077);
-  if (process.argv[2] === 'unlock') unlock();
+  if (process.argv[2] === 'plan') unlock(true);
+  else if (process.argv[2] === 'unlock') unlock(false);
   else if (process.argv[2] === 'build' && !env.RDGEN_BUILD_KEY) await build();
   else throw Error();
 } catch {
-  console.error('::error::Secure Intel job stopped at ' + stage + '. No plaintext fallback.');
+  console.error('::error::RDGen job stopped at ' + stage + '. No plaintext fallback.');
   process.exitCode = 1;
 } finally {
   if (process.argv[2] === 'build') rmSync(tool('private'), { recursive: true, force: true });

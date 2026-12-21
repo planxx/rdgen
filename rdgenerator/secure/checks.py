@@ -20,8 +20,8 @@ from django.test import Client, TestCase, override_settings
 
 from rdgenerator.models import GithubRun
 
-from . import github
-from .client import DEFAULTS, OPTIONS, validate
+from . import art, github
+from .client import CATALOG, DEFAULTS, OPTIONS, PINS, TARGETS, validate
 from .forms import IntelForm
 from .seal import open_image, seal_request
 
@@ -75,7 +75,7 @@ class PrivateBuildTests(TestCase):
         self.work.mkdir()
         self.event = self.root / "event.json"
         self.key = settings.RDGEN_BUILD_KEY
-        for name in ("runner.mjs", "client.py"):
+        for name in ("runner.mjs", "client.py", "catalog.py", "branding.py"):
             shutil.copy(Path(__file__).with_name(name), self.work / name)
         # Only replace build.py and DMG packaging on Linux. Real validation, source patch,
         # Node encryption, Python decryption and HTTP download views are exercised.
@@ -105,7 +105,7 @@ class PrivateBuildTests(TestCase):
             'set -eu\necho "$APP_NAME" >&2\ncp fake.bin "$PRIVATE_DIR/client.dmg"\n'
         )
 
-    def run_step(self, step, token, *, key=None, ok=True):
+    def run_step(self, step, token, *, key=None, ok=True, target="macos", ver="1.5.5"):
         self.event.write_text(json.dumps({"inputs": {"encrypted_request": token}}))
         env = {
             "PATH": os.environ["PATH"],
@@ -116,7 +116,8 @@ class PrivateBuildTests(TestCase):
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_EVENT_PATH": str(self.event),
         }
-        if step == "unlock":
+        env.update(RDGEN_TARGET=target, RDGEN_REF=PINS[ver], GITHUB_OUTPUT=str(self.root / "outputs"))
+        if step in ("unlock", "plan"):
             env["RDGEN_BUILD_KEY"] = self.key if key is None else key
         p = subprocess.run(
             ["node", str(self.work / "runner.mjs"), step],
@@ -192,10 +193,14 @@ class PrivateBuildTests(TestCase):
 
     def test_validation(self):
         self.assertEqual(set(DEFAULTS), set(IntelForm().fields))
-        self.assertEqual(len(OPTIONS), 33)
+        self.assertEqual(len(CATALOG), 150)
+        self.assertGreater(len(OPTIONS), 120)
         for name, field in IntelForm().fields.items():
             for value, _ in getattr(field, "choices", ()):
-                self.assertTrue(IntelForm(dict(DEFAULTS, **{name: value})).is_valid())
+                data = dict(DEFAULTS, platform="windows")
+                data[name] = value
+                form = IntelForm(data)
+                self.assertTrue(form.is_valid(), (name, value, form.errors))
         for invalid in (
             {"app_name": "bad/path"},
             {"idle_minutes": "65536"},
@@ -211,6 +216,100 @@ class PrivateBuildTests(TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate(invalid)
+
+    def test_catalog(self):
+        for target in TARGETS:
+            for version in PINS:
+                _app, maps = validate({"platform": target, "version": version, "language": "zh-cn"})
+                self.assertIn("zh-cn", str(maps))
+        for field in [
+            "hide-tray",
+            "password",
+            "allow-hide-cm",
+            "allow-drm-capture",
+            "default-connect-password",
+        ]:
+            with self.assertRaises(ValueError):
+                validate({"default_settings": field + "=Y"})
+        for target in ["windows", "windows-x86", "linux"]:
+            self.assertEqual(
+                validate({"platform": target, "wallpaper": "Y"})[1]["OVERWRITE_SETTINGS"][
+                    "allow-remove-wallpaper"
+                ],
+                "Y",
+            )
+        with self.assertRaises(ValueError):
+            validate({"wallpaper": "Y"})
+        with self.assertRaises(ValueError):
+            validate(
+                {"platform": "windows", "wallpaper": "N", "override_settings": "allow-remove-wallpaper=Y"}
+            )
+
+    def test_non_mac_archive(self):
+        (self.work / "portable.py").write_text(
+            'import os,shutil\nshutil.copyfile("fake.bin",os.path.join(os.environ["PRIVATE_DIR"],"client.bin"))\n'
+        )
+        fields = dict(DEFAULTS, platform="windows", version="1.5.3", wallpaper="Y")
+        salt, token = seal_request(fields, self.key, REPO)
+        self.run_step("plan", token)
+        outputs = (self.root / "outputs").read_text()
+        self.assertIn("platform=windows", outputs)
+        self.assertIn(PINS["1.5.3"], outputs)
+        self.assertFalse((self.work / "job.keys").exists())
+        self.run_step("unlock", token, ok=False)
+        self.run_step("unlock", token, target="windows", ver="1.5.3")
+        self.run_step("build", token, target="windows", ver="1.5.3")
+        blob = (self.work / github.PAYLOAD).read_bytes()
+        with open_image(io.BytesIO(blob), len(blob), self.key, REPO, salt, RUN_ID, "windows") as f:
+            self.assertEqual(f.read(), self.plain)
+        with self.assertRaises(InvalidTag):
+            open_image(io.BytesIO(blob), len(blob), self.key, REPO, salt, RUN_ID, "linux")
+
+    def test_macos_pair(self):
+        salt, token = seal_request(DEFAULTS, self.key, REPO)
+        self.run_step("plan", token)
+        opts = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+        jobs = json.loads(opts["matrix"])["include"]
+        self.assertEqual([j["os"] for j in jobs], ["macos-26-intel", "macos-26"])
+        self.run_step("unlock", token, target="macos-arm64")
+        self.run_step("build", token, target="macos-arm64")
+        data = (self.work / github.PAYLOAD).read_bytes()
+        with open_image(io.BytesIO(data), len(data), self.key, REPO, salt, RUN_ID, "macos-arm64") as f:
+            self.assertEqual(f.read(), self.plain)
+        with self.assertRaises(InvalidTag):
+            open_image(io.BytesIO(data), len(data), self.key, REPO, salt, RUN_ID)
+        GithubRun.objects.create(uuid=salt, status="sealed-v2:macos:1.5.5:Test", github_run_id=RUN_ID)
+        with (
+            patch.object(github, "status", return_value="failure"),
+            patch.object(github, "available", return_value={"client-sealed-macos-arm64"}),
+        ):
+            page = self.client.get("/jobs/123456/", secure=True)
+            self.assertContains(page, "/download/macos-arm64/")
+            self.assertNotContains(page, "/download/macos/")
+            self.assertEqual(self.client.get("/jobs/123456/download/linux/", secure=True).status_code, 404)
+
+    def test_protected_art(self):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        with patch.object(art, "_directory", return_value=self.root):
+            with self.assertRaises(ValueError):
+                art.prepare({"iconfile": SimpleUploadedFile("bad.png", png[:-1])}, "windows")
+            desc = art.prepare({"iconfile": SimpleUploadedFile("ok.png", png)}, "windows")
+            remote = Client()
+            self.assertEqual(remote.get("/build-assets/", secure=True).status_code, 404)
+            kw = {"secure": True, "HTTP_AUTHORIZATION": "Bearer " + desc["token"]}
+            r = remote.get("/build-assets/", **kw)
+            self.assertEqual(r.status_code, 200)
+            data = b"".join(r.streaming_content)
+            self.assertNotIn(png, data)
+            plain = AESGCM(bytes.fromhex(desc["key"])).decrypt(data[:12], data[12:], art.AAD)
+            self.assertEqual(base64.b64decode(json.loads(plain)["icon"]), png)
+            with patch("time.time", return_value=time.time() + art.TTL + 30):
+                self.assertEqual(remote.get("/build-assets/", **kw).status_code, 404)
 
     def test_request_rejection(self):
         _, token = seal_request(FIELDS, self.key, REPO)
@@ -281,8 +380,8 @@ class PrivateBuildTests(TestCase):
         storage = response(None)
         storage.status_code = 302
         storage.headers = {"Location": "https://sample.blob.core.windows.net/objects/dummy"}
-        api.side_effect = [success, success, listing, storage, success, listing, storage]
-        self.assertContains(self.client.get(start.url, secure=True), "下载 Intel Mac DMG")
+        api.side_effect = [success, listing, success, listing, storage, success, listing, storage]
+        self.assertContains(self.client.get(start.url, secure=True), "下载 Intel · x86_64 DMG")
         with patch("rdgenerator.secure.github.requests.Session") as session:
             storage_client = session.return_value.__enter__.return_value
             result = storage_client.get.return_value.__enter__.return_value

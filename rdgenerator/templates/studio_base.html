@@ -1,0 +1,27 @@
+{% load static %}<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="theme-color" content="#075ff7">
+  <title>{{ title }} · RDGen</title>
+  {% if branded %}<link rel="icon" href="{% static 'studio/mark.webp' %}" type="image/webp">{% endif %}
+  {% block extrahead %}{% endblock %}
+  <style>{% include "builder.css" %}</style>
+</head>
+<body>
+{% if has_permission %}
+<header class="bar"><div class="frame top">
+  <a href="{% url 'admin:index' %}" class="identity">
+    {% if branded %}<picture><source media="(max-width:640px)" srcset="{% static 'studio/mark.webp' %}"><img src="{% static 'studio/wordmark.webp' %}" alt="站点标志"></picture>{% endif %}<span>RDGen</span>
+  </a>
+  <div class="userbar"><span class="avatar" aria-hidden="true">{{ user.get_username|first|upper }}</span><span class="user">{{ user.get_username }}</span>
+    <a href="{% url 'admin:password_change' %}">修改密码</a>
+    <form action="{% url 'admin:logout' %}" method="post">{% csrf_token %}<button><svg viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m6-13 5 5-5 5M8 12h13"/></svg>退出</button></form>
+  </div>
+</div></header>
+{% endif %}
+<main class="frame studio">{% block content %}{% endblock %}</main>
+</body>
+</html>

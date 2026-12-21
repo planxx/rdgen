@@ -1,6 +1,6 @@
 # RDGen, a RustDesk client generator to use with your self-hosted RustDesk server
 
-> **[Intel Mac 加密构建与部署说明](deploy/intel/README.md)** · 此分支的 Intel Mac DMG 工作流只接收由专用站点生成的密文。使用 `rdgen.intel_settings` 启动专用站点。下面的原版站点、镜像和其他平台工作流仍使用原来的流程。
+> **[中文加密构建与部署说明](deploy/intel/README.md)** · 使用 `rdgen.intel_settings` 启动专用站点。保留原来的 `intel-mac-dmg.yml` 接口，支持五类平台。选择 macOS 会同时构建 Intel 和 Apple 芯片两份 DMG。下文提到的旧版站点和工作流仍使用原来的流程。
 
 The upstream client generator is currently hosted [here](https://rdgen.crayoneater.org).
 If you would like to host the generator yourself, see [here](setup.md)

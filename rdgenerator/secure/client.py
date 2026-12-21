@@ -1,208 +1,379 @@
-"""Validate private form data and patch the pinned RustDesk source without logging it."""
+"""Shared form and CI validation for explicitly authorized RustDesk packages."""
 
 import base64
+import ipaddress
 import json
 import re
 import sys
 from pathlib import Path
 
+if __package__:
+    from .catalog import CATALOG, PINS
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from catalog import CATALOG, PINS
+
+# Target ID, user-facing label, output suffix and checks performed on the runner.
+TARGETS = {
+    "macos": ("macOS · Intel x86_64", "dmg"),
+    "macos-arm64": ("macOS · Apple 芯片", "dmg"),
+    "windows": ("Windows · 64 位", "exe"),
+    "windows-x86": ("Windows · 32 位", "exe"),
+    "linux": ("Linux · x86_64", "deb"),
+    "android": ("Android · ARM64", "apk"),
+}
+CHOICES = {k: v for k, v in TARGETS.items() if k != "macos-arm64"}
+CHOICES["macos"] = ("macOS", "dmg")
+WIN = ("windows", "windows-x86")
+MAC = ("macos", "macos-arm64")
+PERMISSIONS = {
+    "keyboard": "enable-keyboard",
+    "clipboard": "enable-clipboard",
+    "file_transfer": "enable-file-transfer",
+    "audio": "enable-audio",
+    "tunnel": "enable-tunnel",
+    "restart": "enable-remote-restart",
+    "record": "enable-record-session",
+    "block_input": "enable-block-input",
+    "remote_config": "allow-remote-config-modification",
+    "printer": "enable-remote-printer",
+    "camera": "enable-camera",
+    "terminal": "enable-terminal",
+}
+COLORS = {
+    "themeColor": "0071FF",
+    "themeSurfaceLight": "EFEFF2",
+    "themeSurfaceDark": "18191E",
+    "themeMeColor": "21790B",
+}
+LANGUAGES = {
+    "zh-cn": "简体中文",
+    "zh-tw": "繁体中文",
+    "en": "英语",
+    "ja": "日语",
+    "ko": "韩语",
+    "de": "德语",
+    "fr": "法语",
+    "ru": "俄语",
+    "es": "西班牙语",
+    "ptbr": "葡萄牙语（巴西）",
+    "it": "意大利语",
+    "nl": "荷兰语",
+    "default": "跟随系统",
+}
+FLAGS = ["disable_installation", "disable_settings", "x_offline", "no_update"]
+BASIC = {"theme": "theme", "language": "lang", "view_style": "view-style", "image_quality": "image-quality"}
+SECURITY = {
+    "lan_discovery": "enable-lan-discovery",
+    "direct_ip": "direct-server",
+    "approve": "approve-mode",
+    "verification": "verification-method",
+    "wallpaper": "allow-remove-wallpaper",
+}
 DEFAULTS = {
+    "platform": "macos",
+    "version": "1.5.5",
+    "config_name": "",
     "app_name": "RustDesk",
+    "direction": "both",
     "id_server": "",
+    "server_port": "",
+    "relay_server": "",
     "public_key": "",
     "api_server": "",
-    "relay_server": "",
-    "direction": "both",
-    "language": "keep",
-    "theme": "keep",
-    "image_quality": "keep",
-    "view_style": "keep",
-    "lan_discovery": "keep",
-    "idle_minutes": "",
-    "keyboard": "keep",
-    "clipboard": "keep",
-    "file_transfer": "keep",
-    "audio": "keep",
+    "site_url": "",
+    "download_url": "",
+    "company": "",
+    "android_id": "",
     "default_settings": "",
     "override_settings": "",
+    "idle_minutes": "",
+    "theme_mode": "default",
+    "permission_mode": "keep",
+    **dict.fromkeys(FLAGS, "N"),
+    **dict.fromkeys(COLORS, ""),
+    **dict.fromkeys({**BASIC, **SECURITY, **PERMISSIONS}, "keep"),
 }
 
+# Never accept credentials in a distributable binary, or suppress connection notices or OS consent.
+UNAVAILABLE = {
+    **dict.fromkeys(
+        ["password", "proxy-password", "preset-address-book-password", "default-connect-password"],
+        "请在设备上单独设置凭据",
+    ),
+    **dict.fromkeys(
+        [
+            "allow-hide-cm",
+            "allow-remote-cm-modification",
+            "allow-drm-capture",
+            "hide-tray",
+            "hide-stop-service",
+            "remove-preset-password-warning",
+            "hide-recording-button",
+            "disable-floating-window",
+            "hide-security-settings",
+            "pre-elevate-service",
+            "allow-insecure-tls-fallback",
+            "allow-command-line-settings-when-settings-disabled",
+        ],
+        "保留连接提示、权限确认和安全检查",
+    ),
+    "enable-privacy-mode": "当前未打包隐私屏组件",
+    "privacy-mode": "当前未打包隐私屏组件",
+    "app-name": "在基础配置中修改应用名称",
+    "floating-window-svg": "不接收脚本或自定义标记",
+}
+PLATFORMS = {
+    **dict.fromkeys(
+        [
+            "enable-remote-printer",
+            "enable-block-input",
+            "enable-directx-capture",
+            "allow-d3d-render",
+            "windows-service-video-save-directory",
+        ],
+        WIN,
+    ),
+    **{k: ("android",) for k, v in CATALOG.items() if v[3] == "Android" and not k.startswith("keep-awake")},
+    "allow-remove-wallpaper": (*WIN, "linux"),
+}
+OPTIONS = {k: v for k, v in CATALOG.items() if k not in UNAVAILABLE}
 
-OPTIONS = {}
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
 
 
-def _allow(group, names, values="Y N"):
-    for name in names.split():
-        OPTIONS[name.replace("_", "-")] = (group, name, values.split())
+def integer(v, lo, hi):
+    return bool(re.fullmatch("[0-9]{1,6}", v) and lo <= int(v) <= hi)
 
 
-_allow("LOCAL_", "theme", "system light dark")
-_allow("LOCAL_", "lang", "zh-cn zh-tw en ja ko")
-_allow(
-    "LOCAL_",
-    "enable-open-new-connections-in-tabs enable-confirm-closing-tabs "
-    "keep-awake-during-outgoing-sessions allow-sync-clipboard-between-sessions",
-)
-_allow("DISPLAY_", "image_quality", "best balanced low")
-_allow("DISPLAY_", "view_style", "original adaptive")
-_allow("DISPLAY_", "codec-preference", "auto vp8 vp9 av1 h264 h265")
-_allow(
-    "DISPLAY_",
-    "show_remote_cursor show_quality_monitor disable_audio disable_clipboard "
-    "follow_remote_cursor follow_remote_window enable-file-copy-paste",
-)
-_allow(
-    "",
-    "enable-lan-discovery allow-auto-disconnect keep-awake-during-incoming-sessions "
-    "enable-abr enable-hwcodec enable-keyboard enable-clipboard enable-file-transfer "
-    "enable-audio enable-record-session enable-camera enable-remote-restart "
-    "enable-terminal enable-tunnel allow-only-conn-window-open",
-)
-_allow("", "access-mode", "custom view")
-_allow("", "auto-disconnect-timeout", "minutes")
+def endpoint(v, port=None):
+    host, sep, num = v.partition(":")
+    need(
+        len(host) <= 253
+        and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", p) for p in host.split(".")),
+        "主机只能填写域名或 IPv4 地址。",
+    )
+    if re.fullmatch("[0-9.]+", host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ValueError("IPv4 地址格式错误。") from None
+    need(not sep or integer(num, 1, 65535), "端口必须在 1 到 65535 之间。")
+    return v if sep or port is None else host + ":" + str(port)
+
+
+def check_value(k, v):
+    kind = CATALOG[k][4]
+    if kind in ("端口", "分钟"):
+        return integer(v, 1, 65535)
+    if re.fullmatch(r"\d+-\d+", kind):
+        return integer(v, *map(int, kind.split("-")))
+    if kind == "语言":
+        return v in LANGUAGES
+    if kind == "秒":
+        return re.fullmatch(r"\d{1,2}(?:\.\d{1,3})?", v) and 0 <= float(v) <= 60
+    if kind == "IP 或 CIDR":
+        try:
+            return v == "," or all(ipaddress.ip_network(a.strip(), strict=False) for a in v.split(","))
+        except ValueError:
+            return False
+    if kind == "ID 列表":
+        return v == "," or re.fullmatch(r"[\w?*-]+(?:,[\w?*-]+)*", v, re.ASCII)
+    if kind == "代理地址":
+        return re.fullmatch(r"(?:https?|socks5)://[A-Za-z0-9.:-]+", v) and endpoint(v.split("//")[1])
+    if kind == "主机及端口":
+        return endpoint(v)
+    if kind in ("文本", "路径", "绝对路径"):
+        return re.fullmatch(r"[\w ./@（）、，。:()\\+-]{1,200}", v) and (
+            kind != "绝对路径" or re.match(r"[A-Za-z]:\\", v)
+        )
+    return v in kind.split(", ")
 
 
 def validate(fields):
-    if not isinstance(fields, dict) or fields.keys() - DEFAULTS.keys():
-        raise ValueError("不支持的参数。")
-    if not all(isinstance(v, str) and len(v) <= 4096 for v in fields.values()):
-        raise ValueError("参数格式或长度不正确。")
-    data = {**DEFAULTS, **fields}
-    app = data["app_name"]
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,39}", app):
-        raise ValueError("应用名以英文字母开头，限 40 个英文字母和数字。")
-
-    def endpoint(value, port):
-        host, sep, number = value.partition(":")
-        if not re.fullmatch(r"[a-zA-Z0-9.-]+", host) or any(
-            not part or part.startswith("-") or part.endswith("-") for part in host.split(".")
-        ):
-            raise ValueError("请填写域名或 IPv4 地址，请勿带路径或协议。")
-        if sep and (not re.fullmatch(r"[0-9]{1,5}", number) or not 1 <= int(number) <= 65535):
-            raise ValueError("端口应在 1 到 65535 之间。")
-        return value if sep or port is None else f"{host}:{port}"
-
-    defaults = {}
-    host, key, api, relay = (
-        data[k].strip() for k in ("id_server", "public_key", "api_server", "relay_server")
+    need(isinstance(fields, dict) and not (fields.keys() - DEFAULTS.keys()), "配置中有未知参数。")
+    need(all(isinstance(v, str) and len(v) <= 4096 for v in fields.values()), "参数格式错误或过长。")
+    d = {**DEFAULTS, **fields}
+    target, ver = d["platform"], d["version"]
+    need(target in TARGETS and ver in PINS, "平台或版本不在支持列表中。")
+    app = d["app_name"] or "RustDesk"
+    need(
+        re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]{0,39}", app),
+        "应用名应为英文字母开头的字母和数字组合，最多 40 位。",
     )
-    if any([host, key, api, relay]):
-        if not host or not key or not api.startswith("https://"):
-            raise ValueError("请同时提供 ID 服务器、公钥和 HTTPS API，或留空全部服务器字段。")
-        if not re.fullmatch(r"[a-zA-Z0-9+/]{43}=", key) or len(base64.b64decode(key, validate=True)) != 32:
-            raise ValueError("请填写 id_ed25519.pub 的完整 Base64 公钥。")
-        api = api.rstrip("/")
-        endpoint(api[len("https://") :], None)
-        defaults = {"custom-rendezvous-server": endpoint(host, 21116), "key": key, "api-server": api}
+    need(
+        re.fullmatch(r"[a-zA-Z0-9_-]{0,48}", d["config_name"]), "配置名只允许英文字母、数字、下划线和短横线。"
+    )
+    need(
+        not d["company"] or re.fullmatch(r"[\w ().,，。（）·-]{1,80}", d["company"]),
+        "请检查公司名，允许中文、字母、数字和常用公司名标点。",
+    )
+    need(
+        not d["android_id"]
+        or (
+            target == "android"
+            and len(d["android_id"]) <= 120
+            and re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+", d["android_id"])
+        ),
+        "安卓应用 ID 应为小写反向域名，如 com.example.remote。",
+    )
+    need(
+        d["theme_mode"] in ("default", "override") and all(d[f] in ("Y", "N") for f in FLAGS),
+        "选项值不正确。",
+    )
+    need(
+        all(not d[k] or re.fullmatch("#?[a-fA-F0-9]{6}", d[k]) for k in COLORS),
+        "请填写六位十六进制颜色，例如 #0071FF。",
+    )
+    if target == "windows-x86":
+        need(
+            not any(d[k] for k in COLORS) and d["x_offline"] == "N",
+            "Windows 32 位使用 Sciter，不支持 Flutter 配色及离线标记。",
+        )
+    if target == "android":
+        need(d["disable_installation"] == "N", "安卓没有桌面安装按钮。")
+    for name in ("api_server", "site_url", "download_url"):
+        u = d[name].rstrip("/")
+        if not u:
+            need(not d[name], "网址应以 https:// 开头。")
+            continue
+        need(
+            len(u) <= 320 and re.fullmatch(r"https://[a-zA-Z0-9.:-]+(?:/[A-Za-z0-9_./~-]*)?", u),
+            "网址必须使用 HTTPS，不能带凭据、查询参数或片段。",
+        )
+        endpoint(u[8:].split("/")[0])
+        if name == "api_server":
+            need("/" not in u[8:], "API 只填写 HTTPS 域名和可选端口。")
+    host, port, key, api, relay = (
+        d[k].strip() for k in ("id_server", "server_port", "public_key", "api_server", "relay_server")
+    )
+    maps = {"DEFAULT_SETTINGS": {}}
+    defaults = maps["DEFAULT_SETTINGS"]
+    if host or key or api or relay or port:
+        need(host and key, "自建服务器请同时填写 ID 主机和公钥。全部留空可使用原版。")
+        need(
+            not port or (integer(port, 1, 65535) and (":" not in host or host.endswith(":" + port))),
+            "ID 端口不合法或与主机中的端口不一致。",
+        )
+        need(
+            re.fullmatch(r"[a-zA-Z0-9+/]{43}=", key) and len(base64.b64decode(key, validate=True)) == 32,
+            "请输入 id_ed25519.pub 中的完整公钥。",
+        )
+        defaults.update({"custom-rendezvous-server": endpoint(host, port or 21116), "key": key})
+        if api:
+            defaults["api-server"] = api.rstrip("/")
         if relay:
             defaults["relay-server"] = endpoint(relay, 21117)
 
-    # Match RustDesk 1.5.5 libs/base/src/config/keys.rs. The form
-    # accepts only the enumerated settings below, never passwords or code.
-    maps = {"DEFAULT_SETTINGS": defaults}
-    direction = data.get("direction") or "both"
-    if direction not in ("both", "incoming", "outgoing"):
-        raise ValueError("连接方向无效。")
-    if direction != "both":
-        maps["HARD_SETTINGS"] = {"conn-type": direction}
+    def put(mode, k, v):
+        k = k.strip().replace("_", "-")
+        v = v.strip()
+        need(k in OPTIONS, UNAVAILABLE.get(k, "不支持这个高级选项，请从目录选择。"))
+        group, name, label, _, kind, *_ = CATALOG[k]
+        need(target in PLATFORMS.get(k, TARGETS), f"当前平台不支持「{label}」。")
+        need(ver not in CATALOG[k][-1], f"所选版本不支持「{label}」。")
+        need(check_value(k, v), f"「{label}」的取值不正确，允许 {kind}。")
+        table = group + "SETTINGS" if group in ("HARD_", "BUILTIN_") else mode + "_" + group + "SETTINGS"
+        dest = maps.setdefault(table, {})
+        need(name not in dest or dest[name] == v, f"「{label}」重复且取值冲突，请清除其中一处。")
+        dest[name] = v
 
-    def put(mode, key, value):
-        key = key.strip().replace("_", "-")
-        value = value.strip()
-        if key == "allow-remove-wallpaper" and value in ("Y", "N"):
-            raise ValueError("RustDesk 1.5.5 不支持在 macOS 移除壁纸，请删除该项。")
-        if key not in OPTIONS:
-            raise ValueError("不支持这个选项，请对照下方可用设置。不要填入密码或令牌。")
-        group, name, choices = OPTIONS[key]
-        if choices == ["minutes"]:
-            if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 65535:
-                raise ValueError("分钟数应在 1 到 65535 之间。")
-        elif value not in choices:
-            raise ValueError(f"{key} 的可选值为 {', '.join(choices)}.")
-        target = maps.setdefault(f"{mode}_{group}SETTINGS", {})
-        if name in target and target[name] != value:
-            raise ValueError(f"{key} 出现冲突。使用文本框填写时，请将对应的下拉选项改为沿用原设置。")
-        target[name] = value
-
-    for field, key in {
-        "language": "lang",
-        "theme": "theme",
-        "image_quality": "image-quality",
-        "view_style": "view-style",
-        "lan_discovery": "enable-lan-discovery",
-        "keyboard": "enable-keyboard",
-        "clipboard": "enable-clipboard",
-        "file_transfer": "enable-file-transfer",
-        "audio": "enable-audio",
-    }.items():
-        value = data.get(field, "")
-        if value and value != "keep":
-            put("DEFAULT", key, value)
-    idle = data.get("idle_minutes", "").strip()
+    need(d["direction"] in ("both", "incoming", "outgoing"), "连接方向无效。")
+    if d["direction"] != "both":
+        put("DEFAULT", "conn-type", d["direction"])
+    for f in FLAGS[:2]:
+        if d[f] == "Y":
+            put("DEFAULT", f, "Y")
+    for field, key in BASIC.items():
+        value = d[field]
+        if value != "keep":
+            put("OVERWRITE" if field == "theme" and d["theme_mode"] == "override" else "DEFAULT", key, value)
+    for field, key in SECURITY.items():
+        if d[field] != "keep":
+            put("OVERWRITE" if field != "verification" else "DEFAULT", key, d[field])
+    idle = d["idle_minutes"].strip()
     if idle:
-        put("DEFAULT", "allow-auto-disconnect", "N" if idle == "0" else "Y")
+        put("OVERWRITE", "allow-auto-disconnect", "N" if idle == "0" else "Y")
         if idle != "0":
-            put("DEFAULT", "auto-disconnect-timeout", idle)
-
+            put("OVERWRITE", "auto-disconnect-timeout", idle)
+    preset = d["permission_mode"]
+    need(preset in ("keep", "custom", "full", "view"), "权限模式无效。")
+    if preset != "keep":
+        put("OVERWRITE", "access-mode", preset)
+    for field, key in PERMISSIONS.items():
+        value = d[field]
+        need(value in ("Y", "N", "keep"), "会话权限值不正确。")
+        if target not in PLATFORMS.get(key, TARGETS):
+            need(value == "keep", f"当前平台不支持「{CATALOG[key][2]}」。")
+            continue
+        if preset in ("full", "view"):
+            value = "Y" if preset == "full" else "N"
+        if value != "keep":
+            put("DEFAULT" if preset == "keep" else "OVERWRITE", key, value)
     for mode, field in [("DEFAULT", "default_settings"), ("OVERWRITE", "override_settings")]:
-        for item in re.split(r"[;\r\n]+", data.get(field, "")):
-            if item.strip():
-                key, sep, value = item.partition("=")
-                if not sep:
-                    raise ValueError("请按 key=value 填写，多项用英文分号或换行分隔。")
-                put(mode, key, value)
-
+        for row in re.split(r"[;\r\n]+", d[field]):
+            if row.strip():
+                k, eq, v = row.partition("=")
+                need(eq, "高级设置每行写一项 key=value。")
+                put(mode, k, v)
     return app, maps
 
 
 def apply_config(fields):
     app, maps = validate(fields)
+    d = {**DEFAULTS, **fields}
 
     def replace(path, before, after):
         path = Path(path)
-        src = path.read_text()
-        if before not in src:
-            raise ValueError(f"Unexpected RustDesk source layout in {path}")
-        path.write_text(src.replace(before, after))
+        src = path.read_text(encoding="utf-8")
+        need(before in src, "不匹配的源码布局")
+        path.write_text(src.replace(before, after), encoding="utf-8")
 
     cfg = "libs/hbb_common/src/config.rs"
-
-    for table, settings_map in maps.items():
-        if not settings_map:
+    for table, values in maps.items():
+        if not values:
             continue
         entries = ", ".join(
-            f'("{k}".to_owned(), {json.dumps(v)}.to_owned())' for k, v in settings_map.items()
+            f'("{k}".to_owned(), {json.dumps(v, ensure_ascii=False)}.to_owned())' for k, v in values.items()
         )
         prefix = f"pub static ref {table}: RwLock<HashMap<String, String>> = "
         replace(
             cfg, prefix + "Default::default();", prefix + "RwLock::new(HashMap::from([" + entries + "]));"
         )
-
     if app != "RustDesk":
-        bundle = "com." + app.lower() + ".app"
         replace(
             cfg,
             'APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());',
             f'APP_NAME: RwLock<String> = RwLock::new("{app}".to_owned());',
         )
-        settings = "flutter/macos/Runner/Configs/AppInfo.xcconfig"
-        replace(settings, "PRODUCT_NAME = RustDesk", "PRODUCT_NAME = " + app)
-        replace(settings, "com.carriez.flutterHbb", bundle)
-        project = "flutter/macos/Runner.xcodeproj/"
-        replace(project + "project.pbxproj", "com.carriez.rustdesk", bundle)
-        for path in [
-            project + "project.pbxproj",
-            project + "xcshareddata/xcschemes/Runner.xcscheme",
-            "build.py",
-        ]:
-            replace(path, "RustDesk.app", app + ".app")
-        plist = "flutter/macos/Runner/Info.plist"
-        replace(plist, "com.carriez.rustdesk", bundle)
-        replace(plist, "<string>rustdesk</string>", f"<string>{app.lower()}</string>")
+        if d["platform"] in MAC:
+            bundle = "com." + app.lower() + ".app"
+            settings = "flutter/macos/Runner/Configs/AppInfo.xcconfig"
+            replace(settings, "PRODUCT_NAME = RustDesk", "PRODUCT_NAME = " + app)
+            replace(settings, "com.carriez.flutterHbb", bundle)
+            project = "flutter/macos/Runner.xcodeproj/"
+            replace(project + "project.pbxproj", "com.carriez.rustdesk", bundle)
+            for path in [
+                project + "project.pbxproj",
+                project + "xcshareddata/xcschemes/Runner.xcscheme",
+                "build.py",
+            ]:
+                replace(path, "RustDesk.app", app + ".app")
+            plist = "flutter/macos/Runner/Info.plist"
+            replace(plist, "com.carriez.rustdesk", bundle)
+            replace(plist, "<string>rustdesk</string>", f"<string>{app.lower()}</string>")
+    if __package__:
+        from .branding import brand
+    else:
+        from branding import brand
+    brand(d, app, replace)
 
 
 if __name__ == "__main__":
     try:
-        apply_config(json.load(sys.stdin))
-    except (OSError, ValueError, KeyError, TypeError):
-        sys.exit("Cannot apply Intel client settings.")
+        apply_config(json.load(sys.stdin.buffer))
+    except Exception:  # noqa: BLE001 - never disclose user data in CI
+        sys.exit("客户端配置与源码不匹配。")

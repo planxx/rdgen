@@ -1,61 +1,97 @@
-{% extends "admin/base_site.html" %}
-{% load static %}
-{% block extrastyle %}
-{{ block.super }}
-<link rel="stylesheet" href="{% static 'admin/css/forms.css' %}">
-<style>
-  #content {max-width: 1080px; margin:auto; width: calc(100% - 80px); box-sizing: border-box}
-  .intel-layout {display:grid; grid-template-columns:minmax(0, 1fr) 218px; gap:24px}
-  .intel-form .pair {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem 1.5rem; padding:18px; border:1px solid var(--hairline-color); border-top:0}
-  .intel-form label {display:block; font-weight:600; margin-bottom:7px}
-  .intel-form :is(input:not([type=submit]),select,textarea) {width:100%; box-sizing:border-box; font:inherit}
-  .intel-form :is(input:not([type=submit]),select) {height:38px}
-  .intel-form textarea {resize:vertical}
-  .intel-form .help {padding:4px 0; line-height:1.6}
-  .intel-form summary {cursor:pointer; color:var(--link-fg); padding-bottom:12px}
-  .intel-form td {overflow-wrap:anywhere}
-  .intel-form table {width:100%;table-layout:fixed}
-  .intel-form .submit-row {margin-top:8px}
-  .intel-aside .module {background:var(--darkened-bg)}
-  .intel-aside .info {padding:12px 15px; line-height:1.75; overflow-wrap:anywhere}
-  .intel-aside a {display:block; padding:10px 14px; border-bottom:1px solid var(--hairline-color)}
-  @media(max-width:900px) {#content {width:100%} .intel-layout {grid-template-columns:1fr}}
-  @media(max-width:620px) {.intel-form .pair {grid-template-columns:1fr}}
-</style>
-{% endblock %}
-{% block nav-breadcrumbs %}{% endblock %}
+{% extends "studio_base.html" %}{% load static %}
 {% block content %}
-<div class="intel-layout">
-<form method="post" class="intel-form" autocomplete="off">
+<div class="studio">
+  <div class="toolbar">
+    <h1>构建客户端</h1>
+    <div class="actions">
+      <input type="file" id="load-file" accept=".json,application/json" hidden>
+      <button type="button" id="load"><svg viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 16v4h16v-4"/></svg>导入配置</button>
+      <button type="button" id="save"><svg viewBox="0 0 24 24"><path d="M4 3h12l5 5v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1M7 3v6h9V3M7 21v-8h10v8"/></svg>保存配置</button>
+    </div>
+  </div>
+  <p class="notice" role="status" id="notice" hidden></p>
+  <noscript><p>请启用 JavaScript 以使用配置导入、平台联动与预览。</p></noscript>
+  <form id="builder" method="post" autocomplete="off" enctype="multipart/form-data">
   {% csrf_token %}
-  {{ form.non_field_errors }}
-  {% for heading, fields in groups %}
-  <fieldset class="module">
-    <h2>{{ heading }}</h2>
-    <div class="pair">
-      {% for field in fields %}
-      <div>{{ field.label_tag }}{{ field }}{{ field.errors }}
-        {% if field.help_text %}<div class="help" id="{{ field.auto_id }}_helptext">{{ field.help_text }}</div>{% endif %}
-      </div>
+  {% if form.errors %}<div class="alert" role="alert">未提交构建。{{ form.non_field_errors }}
+    {% for field in form %}{% if field.errors %}<a href="#{{ field.id_for_label }}" data-error="{{ field.name }}">{{ field.label }} · {{ field.errors|join:" " }}</a>{% endif %}{% endfor %}
+    <small>如果之前选择了图片，提交前请重新选择。</small></div>{% endif %}
+  <div class="workspace">
+    <div class="editor">
+      <nav id="tabs" aria-label="配置分区">
+      {% for name,title,groups in panels %}
+        <button type="button" aria-controls="panel-{{ name }}" data-tab="{{ name }}" aria-pressed="{% if forloop.first %}true{% else %}false{% endif %}">{{ title }}</button>
+      {% endfor %}
+      </nav>
+      {% for name,title,groups in panels %}
+      <section class="panel" id="panel-{{ name }}" aria-label="{{ title }}">
+        {% for heading,fields,note in groups %}
+        <div class="section"><h2>
+          <svg viewBox="0 0 24 24" aria-hidden="true">{% if heading == '服务器设置' %}<rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M17 6.5h1m-1 11h1"/>{% elif name == 'visual' %}<path d="M12 3a9 9 0 1 0 0 18c4 0-2-6 3-6h3c5 0 4-12-6-12z"/><circle cx="8" cy="10" r="1"/><circle cx="12" cy="7" r="1"/><circle cx="16" cy="10" r="1"/>{% elif name == 'permissions' or name == 'security' %}<path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6"/>{% else %}<path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>{% endif %}</svg>{{ heading }}</h2>
+        <div class="fields">
+        {% for f in fields %}
+          <div class="setting {{ f.name }}" data-for="{{ f.name }}">
+            {{ f.label_tag }}
+            {% if f.name in ui.colors %}
+              <div class="color"><input type="color" aria-label="选择{{ f.label }}" data-color="{{ f.name }}">{{ f }}<button type="button" title="还原原版颜色" data-reset="{{ f.name }}">还原</button></div>
+            {% else %}{{ f }}{% endif %}
+            {{ f.errors }}<small class="why" hidden></small>
+          </div>
+        {% endfor %}
+        </div>{% if note %}<p class="note">{{ note }}</p>{% endif %}</div>
+        {% endfor %}
+        {% if name == "security" %}
+        <details><summary>连接提示与系统授权</summary>
+        <p class="note">第三方 API 连接保留加密握手，不应用旧版延迟补丁。连接窗口保持可见。Linux 屏幕共享沿用系统授权。此站点不提供预置固定密码、隐藏连接窗口或绕过系统授权的开关。</p></details>
+        {% elif name == "visual" %}
+        <div class="section">
+          <h2>品牌图片</h2>
+          <div class="fields">
+          <div class="setting" data-for="iconfile"><label for="iconfile">应用图标</label><input id="iconfile" name="iconfile" type="file" accept="image/png"><small>正方形 PNG</small><img alt="应用图标预览" hidden><button type="button" data-clear="iconfile" hidden>移除</button></div>
+          <div class="setting" data-for="logofile"><label for="logofile">应用标志</label><input id="logofile" name="logofile" type="file" accept="image/png"><small class="why" hidden></small><img alt="应用标志预览" hidden><button type="button" data-clear="logofile" hidden>移除</button></div>
+          </div>
+          <p class="note">每张 PNG 不超过 2 MiB，边长不超过 2048 像素。构建机需可通过 HTTPS 读取本站的临时加密图片。本版未接入 Windows 隐私屏组件。</p>
+        </div>
+        {% elif name == "advanced" %}
+        <div class="section">
+          <h2>配置键目录 <span class="sub" id="count"></span></h2>
+          <input type="search" id="search" placeholder="搜索中文名称、配置键或分类" aria-label="搜索配置键">
+          <div class="filters" id="filters">
+            <button type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-filter="useful" aria-pressed="false">常用</button>
+            <button type="button" data-filter="owned" aria-pressed="false">表单已有</button>
+            <button type="button" data-filter="available" aria-pressed="false">本平台可用</button>
+          </div>
+          <div id="key-results" aria-live="polite"></div>
+        </div>
+        {% endif %}
+      </section>
       {% endfor %}
     </div>
-  </fieldset>
-  {% endfor %}
-  <details>
-    <summary>查看 {{ options|length }} 个可用设置及取值</summary>
-    <p>每行写一项 key=value，也可用英文分号分隔。强制设置优先于本地设置和默认设置。macOS 不支持移除壁纸。</p>
-    <table><thead><tr><th>配置键</th><th>允许值</th></tr></thead>
-    <tbody>{% for name, values in options %}<tr><td>{{ name }}</td><td>{{ values }}</td></tr>{% endfor %}</tbody></table>
-  </details>
-  <div class="submit-row"><input class="default" type="submit" value="加密并提交构建"></div>
-</form>
-<aside class="intel-aside">
-  <div class="module"><h2>构建目标</h2><div class="info">RustDesk 1.5.5<br>macOS · Intel x86_64<br>DMG · 本地临时签名<br>未经 Apple 公证</div></div>
-  <div class="module"><h2>配置与下载</h2><div class="info">使用自建服务时，请同时填写 ID 服务器、公钥和 API。请勿填写密码、令牌或私钥。<br><br>GitHub 接收加密配置。构建机会临时解密。生成的加密文件保留 7 天，请在本站登录下载。</div></div>
-  <div class="module"><h2>最近构建</h2>
-    {% for job in jobs %}<a href="{% url 'admin:intel_job' job.github_run_id %}">#{{ job.github_run_id }}</a>
-    {% empty %}<div class="info">尚无构建记录</div>{% endfor %}
+    <aside>
+      <div class="summary">
+        <h2>本次构建</h2>
+        <div class="strip">
+          <div><div class="value" id="target"></div><div id="edition"></div></div>
+          {% if branded %}<img src="{% static 'studio/mark.webp' %}" alt="">{% endif %}
+        </div>
+        <div class="preview" aria-label="客户端配色示意，不代表实际连接状态">
+          <div class="caption"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span id="app-caption"></span><button id="night" type="button">深色预览</button></div>
+          <div class="sample"><div><span>本机 ID</span><strong>123 456 789</strong></div><span class="connect">连接</span></div>
+        </div>
+        <p class="note sign"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg><span id="signed"></span></p>
+        <button type="submit" class="submit" id="submit-build"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>加密并提交构建</button>
+        <p class="note">安装包加密保留 7 天，登录本站下载。</p>
+      </div>
+      <div class="recent"><h2>最近构建</h2>
+        {% for job in jobs %}<a href="{% url 'admin:intel_job' job.run_id %}"><strong>{{ job.title }} · {{ job.kind }}</strong><small>{{ job.target }} · #{{ job.run_id }}</small></a>
+        {% empty %}<p class="note empty">暂无构建记录</p>{% endfor %}
+      </div>
+    </aside>
   </div>
-</aside>
+  </form>
+  <dialog id="confirm-build"><h2>确认提交构建</h2><p id="confirm-target"></p><p class="note">提交后将使用 GitHub Actions 构建。请确认填写的是服务器公钥，没有包含密码或令牌。</p><div class="actions"><button id="cancel" type="button">继续编辑</button><button class="submit" type="button" id="go">确认提交</button></div></dialog>
 </div>
+{{ ui|json_script:"builder-ui" }}
+<script>{% include "builder.js" %}</script>
 {% endblock %}
