@@ -99,10 +99,17 @@ def arch_linux(tree):
         "--noconfirm",
         "--force",
     )
-    package = single("packaging/res/rustdesk-*-x86_64.pkg.tar.zst")
+    # Modern makepkg also emits rustdesk-debug. Keep the sole main package
+    # for the numbered RustDesk versions, then check its internal identity.
+    package = single("packaging/res/rustdesk-[0-9]*-x86_64.pkg.tar.zst")
     listing = subprocess.check_output(["tar", "--zstd", "-tf", package], text=True).splitlines()
-    if ".PKGINFO" not in listing or "usr/share/rustdesk/rustdesk" not in listing:
-        raise ValueError("Invalid Arch package")
+    required = {".PKGINFO", "usr/share/rustdesk/rustdesk", "usr/share/rustdesk/lib/librustdesk.so"}
+    if not required.issubset(listing):
+        raise ValueError("Invalid Arch package contents")
+    info = subprocess.check_output(["tar", "--zstd", "-xOf", package, ".PKGINFO"], text=True)
+    for key, expected in (("pkgname", "rustdesk"), ("arch", "x86_64")):
+        if re.findall(rf"^{key} = (.+)$", info, re.MULTILINE) != [expected]:
+            raise ValueError("Invalid Arch package identity")
     return package
 
 
