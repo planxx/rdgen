@@ -161,3 +161,178 @@ jobs:
           $arch = $summary.Property(7)
           Write-Host "Windows Installer template = $arch"
           if ($arch -notmatch '^x64;') { throw 'Expected an x64 package' }
+      - name: Check all CFB stream lengths on this public fixture
+        shell: bash
+        working-directory: source
+        run: |
+          python -I - <<'PY'
+          from pathlib import Path
+          import struct
+          from uuid import UUID
+          MIB = 1024 * 1024
+          def need(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          def u16(data, offset):
+              return struct.unpack_from("<H", data, offset)[0]
+
+
+          def u32(data, offset):
+              return struct.unpack_from("<I", data, offset)[0]
+
+
+          def msi_summary(data):
+              # Windows Installer uses PID_TEMPLATE (7) in the SummaryInformation property set.
+              need(len(data) >= 48 and data[:2] == b"\xfe\xff", "MSI 摘要无效")
+              fmtid = UUID("f29f85e0-4ff9-1068-ab91-08002b27b3d9").bytes_le
+              need(u32(data, 24) == 1 and data[28:44] == fmtid, "MSI 摘要格式异常")
+              start = u32(data, 44)
+              need(48 <= start <= len(data) - 8, "MSI 属性表位置异常")
+              size, count = struct.unpack_from("<II", data, start)
+              need(1 <= count <= 256 and 8 + 8 * count <= size <= len(data) - start, "MSI 属性表不完整")
+              props = data[start : start + size]
+              offsets = [u32(props, p + 4) for p in range(8, 8 + count * 8, 8) if u32(props, p) == 7]
+              need(len(offsets) == 1, "MSI 平台字段缺失或重复")
+              at = offsets[0]
+              need(8 + count * 8 <= at <= size - 8, "MSI 平台字段位置异常")
+              kind, length = struct.unpack_from("<II", props, at)
+              need(kind in (30, 31) and 2 <= length <= 1024, "MSI 平台字段类型异常")
+              n = length * (2 if kind == 31 else 1)
+              need(at + 8 + n <= size, "MSI 平台字段截断")
+              raw = props[at + 8 : at + 8 + n]
+              template = raw.decode("utf-16le" if kind == 31 else "ascii").rstrip("\0")
+              need(template.split(";", 1)[0].lower() == "x64", "MSI 的 Template 架构不是 x64")
+
+
+          def msi(f, size):
+              # Read only the bounded CFB directory, allocation tables and summary streams.
+              header = f.read(512)
+              need(header[:8] == bytes.fromhex("d0cf11e0a1b11ae1"), "MSI 复合文件头异常")
+              major, order, power, mini_power = struct.unpack_from("<4H", header, 26)
+              need((major, power) in ((3, 9), (4, 12)) and order == 65534 and mini_power == 6, "MSI 扇区格式不符")
+              sector = 1 << power
+              # A Windows Installer file can end at the last stream byte, without
+              # filling the unallocated portion of the last physical sector.
+              total = (size + sector - 1) // sector - 1
+              width = sector // 4
+              free, end = 0xFFFFFFFF, 0xFFFFFFFE
+              cutoff = u32(header, 56)
+              remainder = size % sector
+              print(
+                  f"  CFB 版本 {major} · 文件 {size} 字节 · 扇区 {sector} 字节 · 末扇区 {remainder or sector} 字节 · 小流阈值 {cutoff}",
+                  flush=True,
+              )
+              need(cutoff == 4096, "MSI 小流阈值不是 4096")
+
+              def block(index, length=sector):
+                  need(0 <= index < total, "MSI 扇区越界")
+                  f.seek((index + 1) * sector)
+                  need(0 < length <= sector, "MSI 读取长度异常")
+                  data = f.read(length)
+                  need(len(data) == length, "MSI 分配表或流数据截断")
+                  return data
+
+              fat_count, directory = struct.unpack_from("<II", header, 44)
+              mini_at, mini_count, ext, ext_count = struct.unpack_from("<4I", header, 60)
+              need(0 < fat_count <= 16384 and ext_count <= 256 and mini_count <= 32768, "MSI 分配表异常")
+              ids = list(struct.unpack_from("<109I", header, 76))
+              used = set()
+              for _ in range(ext_count):
+                  need(ext not in used, "MSI 分配表循环")
+                  used.add(ext)
+                  entries = struct.unpack(f"<{width}I", block(ext))
+                  ids.extend(entries[:-1])
+                  ext = entries[-1]
+              ids = [i for i in ids if i != free]
+              need(len(ids) == len(set(ids)) == fat_count and fat_count * width >= total, "MSI 分配表不完整")
+              table = b"".join(block(i) for i in ids)
+
+              def walk(first, index, unit, limit, length, taken, fetch=None, cap=None):
+                  # Follow a FAT chain up to its declared length. Never invent missing data.
+                  need(length is None or 0 <= length <= limit, "MSI 流长度越界")
+                  if length == 0:
+                      return b""
+                  chunks = bytearray()
+                  done = 0
+                  while first != end:
+                      need(0 <= first < len(index) // 4 and first < len(taken), "MSI 流索引越界")
+                      need(not taken[first], "MSI 扇区链循环或重复引用")
+                      taken[first] = 1
+                      take = unit if length is None else min(unit, length - done)
+                      need(take > 0, "MSI 流链超出声明长度")
+                      need(first * unit + take <= limit, "MSI 流引用的字节不完整")
+                      if cap is not None:
+                          need(done + take <= cap, "MSI 元数据过大")
+                      if fetch is not None:
+                          part = fetch(first, take)
+                          need(len(part) == take, "MSI 流数据不完整")
+                          chunks.extend(part)
+                      done += take
+                      first = u32(index, first * 4)
+                  need(length is None or length == done, "MSI 流链短于声明长度")
+                  return chunks
+
+              normal = bytearray(total)
+              for i in used:
+                  need(u32(table, 4 * i) == 0xFFFFFFFC, "MSI DIFAT 标志无效")
+                  normal[i] = 1
+              for i in ids:
+                  need(u32(table, 4 * i) == 0xFFFFFFFD and not normal[i], "MSI FAT 标志无效")
+                  normal[i] = 1
+
+              def regular(first, length, cap=None):
+                  return walk(first, table, sector, size - sector, length, normal, block if cap else None, cap)
+
+              entries = regular(directory, None, 8 * MIB)
+              need(len(entries) >= 128 and entries[66] == 5, "MSI 根目录异常")
+              installer = UUID("000c1084-0000-0000-c000-000000000046").bytes_le
+              need(entries[80:96] == installer, "复合文件不是 Windows Installer 数据库")
+
+              def location(entry):
+                  n = struct.unpack_from("<Q", entry, 120)[0]
+                  return u32(entry, 116), n if major == 4 else n & 0xFFFFFFFF
+
+              mini_fat = regular(mini_at, mini_count * sector, 8 * MIB)
+              root, length = location(entries[:128])
+              buf = regular(root, length, 32 * MIB)
+              mini = bytearray((len(buf) + 63) // 64)
+
+              def small(i, n):
+                  return buf[i * 64 : i * 64 + n]
+
+              summary = None
+              has_cab = False
+              for pos in range(128, len(entries), 128):
+                  item = entries[pos : pos + 128]
+                  if item[66] != 2:
+                      continue
+                  width_name = u16(item, 64)
+                  need(2 <= width_name <= 64 and width_name % 2 == 0, "MSI 流名称异常")
+                  name = item[: width_name - 2].decode("utf-16le")
+                  start, n = location(item)
+                  is_summary = name == "\x05SummaryInformation"
+                  if is_summary:
+                      need(summary is None and 48 <= n <= MIB, "MSI 摘要重复或长度无效")
+                  if n < 4096:
+                      data = walk(start, mini_fat, 64, len(buf), n, mini, small if is_summary else None)
+                  else:
+                      data = regular(start, n, MIB if is_summary else None)
+                      if n > MIB:
+                          head = block(start, 36)
+                          if head[:4] == b"MSCF":
+                              need(36 <= u32(head, 8) <= n, "MSI 内嵌 CAB 声明长度异常")
+                              has_cab = True
+                  if is_summary:
+                      summary = data
+              need(summary is not None and has_cab, "MSI 缺少摘要或内嵌 CAB 安装数据")
+              msi_summary(summary)
+              if remainder:
+                  need(normal[-1], "MSI 末尾存在未被任何流引用的额外数据")
+              return "MSI · x64 · 内嵌 CAB · 流长度校验通过"
+
+
+          p = next(Path('res/msi/Package/bin').glob('*/Release/en-us/Package.msi'))
+          with p.open('rb') as f:
+              result = msi(f, p.stat().st_size)
+              print("CFB smoke test passed:", result)
+          PY
