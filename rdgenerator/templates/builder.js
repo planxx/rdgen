@@ -49,11 +49,16 @@
     get('night').setAttribute('aria-label',dark?'切换到浅色预览':'切换到深色预览');
     p.classList.toggle('dark',dark);
     get('app-caption').textContent=val('app_name')||'RustDesk';
-    const platform=val('platform'),[name,ext]=ui.targets[platform];
-    get('target').textContent=platform==='macos'?'macOS · Intel 和 Apple 芯片':name;
-    get('edition').textContent='RustDesk '+(val('version')==='master'?'开发版':val('version'))+' · '+
-        (platform==='macos'?'2 份 DMG':ext.toUpperCase());
-    get('signed').textContent=({dmg:'DMG 使用临时签名，未经 Apple 公证。',apk:'APK 使用临时测试签名。不同签名无法覆盖安装。',deb:'DEB 适用于 Debian 和 Ubuntu 系统。',exe:'EXE 未使用代码签名证书。'})[ext];
+    const platform=val('platform'),[name,kind]=ui.summaries[platform];
+    get('target').textContent=name;
+    get('edition').textContent='RustDesk '+(val('version')==='master'?'开发版':val('version'))+' · '+kind;
+    get('signed').textContent=({
+      macos:'DMG 使用临时签名，未经 Apple 公证。',
+      android:'APK 使用临时测试签名。不同签名无法覆盖安装。',
+      linux:'两种架构均生成 DEB、RPM、SUSE RPM、AppImage 和 Flatpak。Arch Linux 另提供 x86_64 软件包。',
+      windows:'EXE 和 MSI 未使用代码签名证书。',
+      'windows-x86':'32 位 EXE 未使用代码签名证书。'
+    })[platform];
     const plain=platform==='windows-x86';
     p.hidden=plain;
 
@@ -323,7 +328,12 @@
     }
     e.preventDefault();
     if(importing)return;
-    get('confirm-target').textContent=get('target').textContent+' · '+get('edition').textContent+' · '+(val('config_name')||val('app_name')||'RustDesk');
+    const prefix=val('config_name').trim()||val('app_name').trim()||'RustDesk';
+    const summary=get('confirm-target');
+    summary.textContent=get('target').textContent+' · '+get('edition').textContent;
+    for(const suffix of ui.download_suffixes[val('platform')]){
+      summary.append(node('small',prefix+suffix));
+    }
     const enabled=perm.filter(k=>supports(ui.permissions[k])&&val(k)==='Y');
     const sensitive=enabled.filter(k=>['terminal','camera','file_transfer','remote_config','restart'].includes(k));
     const policy=val('direction')==='outgoing'?'仅发起连接。':

@@ -22,6 +22,8 @@ jobs:
     outputs:
       platform: ${{ steps.route.outputs.platform }}
       matrix: ${{ steps.route.outputs.matrix }}
+      bridges: ${{ steps.route.outputs.bridges }}
+      packages: ${{ steps.route.outputs.packages }}
       ref: ${{ steps.route.outputs.ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -39,7 +41,7 @@ jobs:
     if: needs.plan.outputs.platform != 'windows-x86'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.bridges) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 75
     steps:
@@ -83,7 +85,7 @@ jobs:
           cp flutter/macos/Runner/bridge_generated.h flutter/ios/Runner/bridge_generated.h
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: bridge-${{ matrix.platform }}
+          name: bridge-${{ matrix.bridgeId }}
           if-no-files-found: error
           retention-days: 1
           path: |
@@ -126,7 +128,7 @@ jobs:
         run: |
           umask 077
           mkdir "$RUNNER_TEMP/rdgen-intel"
-          cp rdgen-tools/rdgenerator/secure/{runner.mjs,client.py,branding.py,catalog.py,portable.py,package.sh} "$RUNNER_TEMP/rdgen-intel/"
+          cp rdgen-tools/rdgenerator/secure/{runner.mjs,outputs.json,client.py,branding.py,catalog.py,portable.py,package.sh} "$RUNNER_TEMP/rdgen-intel/"
           cp rdgen-tools/.github/patches/{themeColors.py,xoffline.py} "$RUNNER_TEMP/rdgen-intel/"
       - name: Derive per-job keys before installing other tools
         env:
@@ -143,7 +145,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         if: env.RDGEN_TARGET != 'windows-x86'
         with:
-          name: bridge-${{ matrix.platform }}
+          name: bridge-${{ matrix.bridgeId }}
           path: source
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -174,12 +176,23 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y clang cmake libclang-dev llvm-dev nasm ninja-build pkg-config
-          if [[ "$RDGEN_TARGET" == linux ]]; then
+          if [[ "$RDGEN_TARGET" == linux* ]]; then
             sudo apt-get install -y libayatana-appindicator3-dev libasound2-dev libgstreamer1.0-dev \
               libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev \
               libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev libfuse3-dev libpam0g-dev \
               libsystemd-dev libssl-dev libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libgbm-dev \
-              libdrm-dev libxtst-dev libxinerama-dev libxrandr-dev rpm patchelf
+              libdrm-dev libxtst-dev libxinerama-dev libxrandr-dev libegl1-mesa-dev libgles2-mesa-dev \
+              libx11-dev libxcursor-dev libxext-dev libxi-dev libxss-dev libudev-dev \
+              patchelf unzip xz-utils g++ libxkbcommon-x11-dev
+            python -m pip install --only-binary=:all: meson==1.9.1
+            echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> "$GITHUB_ENV"
+            echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+            if [[ "$RDGEN_TARGET" == linux-arm64 ]]; then
+              test "$(uname -m)" = aarch64
+              python -m pip install --only-binary=:all: cmake==4.3.0
+              echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+              echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
+            fi
           else
             echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
             echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
@@ -192,6 +205,9 @@ jobs:
         if: env.RDGEN_TARGET == 'windows-x86'
         with:
           version: '15.0.6'
+      - name: Set up MSBuild for the x64 MSI
+        if: env.RDGEN_TARGET == 'windows'
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57
       - name: Set up native 32-bit Sciter toolchain
         working-directory: source
         if: env.RDGEN_TARGET == 'windows-x86'
@@ -208,14 +224,14 @@ jobs:
           components: rustfmt
 
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
-        if: env.RDGEN_TARGET != 'windows-x86'
+        if: env.RDGEN_TARGET != 'windows-x86' && env.RDGEN_TARGET != 'linux-arm64'
         with:
           channel: stable
           flutter-version: ${{ matrix.flutter }}
           cache: false
       - name: Apply matching Flutter SDK and upstream patches
         working-directory: source
-        if: env.RDGEN_TARGET != 'windows-x86'
+        if: env.RDGEN_TARGET != 'windows-x86' && env.RDGEN_TARGET != 'linux-arm64'
         run: |
           sdk="$(dirname "$(dirname "$(command -v flutter)")")"
           args=()
@@ -232,9 +248,33 @@ jobs:
           if test -f .github/patches/flutter_3.22_bridge_pubspec.lock.diff; then args+=(--enforce-lockfile); fi
           cd flutter
           flutter pub get "${args[@]}"
+      - name: Prepare native Linux ARM64 Flutter SDK and shader assets
+        if: env.RDGEN_TARGET == 'linux-arm64'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$FLUTTER_SDK" = 3.24.5
+          sdk="$RUNNER_TEMP/flutter-elinux"
+          git clone --quiet https://github.com/sony/flutter-elinux.git "$sdk"
+          git -C "$sdk" checkout --quiet --detach ac5e8387cdeadece7ed747d99da24d02adb354a6
+          export PATH="$sdk/bin:$PATH"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          flutter-elinux doctor -v
+          flutter-elinux precache --linux
+          asset="$RUNNER_TEMP/flutter.tar.xz"
+          curl -fLsS --retry 3 -o "$asset" https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.24.5-stable.tar.xz
+          echo "a7c82f551a9eae018e078f6bb186171e5a77920d35a3d75a61d9a593d0a9e4ae  $asset" | sha256sum -c -
+          tar -xf "$asset" -C "$RUNNER_TEMP" flutter/bin/cache/artifacts/engine/linux-x64/shader_lib
+          cp -R "$RUNNER_TEMP/flutter/bin/cache/artifacts/engine/linux-x64/shader_lib" "$sdk/flutter/bin/cache/artifacts/engine/linux-arm64/"
+          rm -f "$asset"
+          git -C "$sdk/flutter" apply "$PWD/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          args=()
+          if test -f .github/patches/flutter_3.22_bridge_pubspec.lock.diff; then args+=(--enforce-lockfile); fi
+          cd flutter
+          flutter-elinux pub get "${args[@]}"
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
         id: ndk
-        if: env.RDGEN_TARGET == 'android'
+        if: startsWith(env.RDGEN_TARGET, 'android')
         with:
           ndk-version: r28c
           add-to-path: true
@@ -255,22 +295,31 @@ jobs:
             windows) triplet=x64-windows-static ;;
             windows-x86) triplet=x86-windows-static ;;
             linux) triplet=x64-linux ;;
-            android)
-              rustup target add aarch64-linux-android
+            linux-arm64) triplet=arm64-linux ;;
+            android*)
+              case "$RDGEN_TARGET" in
+                android) triple=aarch64-linux-android; abi=arm64-v8a ;;
+                android-armv7) triple=armv7-linux-androideabi; abi=armeabi-v7a ;;
+                android-x64) triple=x86_64-linux-android; abi=x86_64 ;;
+                *) exit 1 ;;
+              esac
+              rustup target add "$triple"
               cargo install cargo-ndk --version 3.1.2 --locked
-              bash flutter/build_android_deps.sh arm64-v8a
+              bash flutter/build_android_deps.sh "$abi"
               exit 0 ;;
             *) exit 1 ;;
           esac
           if [[ "$RUNNER_OS" == Windows ]]; then export VCPKG_DEFAULT_HOST_TRIPLET="$triplet"; fi
           "$VCPKG_ROOT/vcpkg" install --triplet="$triplet" --x-install-root="$VCPKG_ROOT/installed"
       - name: Apply settings, compile, verify and encrypt
+        id: compile
         working-directory: source
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: node "$RUNNER_TEMP/rdgen-intel/runner.mjs" build
       - name: Publish only encrypted client bytes
+        if: success() || (failure() && env.RDGEN_TARGET == 'windows' && steps.compile.outputs.primary == 'ready')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: client-sealed-${{ matrix.platform }}
@@ -279,6 +328,99 @@ jobs:
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
+      - name: Publish encrypted Windows MSI
+        if: env.RDGEN_TARGET == 'windows'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: client-sealed-windows-msi
+          path: ${{ runner.temp }}/rdgen-intel/msi/installer.enc
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
       - name: Clean up temporary keys and installer
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/rdgen-intel"
+
+  linux-packages:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.outputs.platform == 'linux' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.packages) }}
+    runs-on: ${{ matrix.os }}
+    environment: rdgen-intel
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      RDGEN_REF: ${{ needs.plan.outputs.ref }}
+      RDGEN_TARGET: ${{ matrix.platform }}
+      FORMAT: ${{ matrix.format }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: tools
+          sparse-checkout: rdgenerator/secure
+          persist-credentials: false
+      - name: Authenticate Linux recipe and derive job keys
+        env:
+          RDGEN_BUILD_KEY: ${{ secrets.RDGEN_BUILD_KEY }}
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/rdgen-intel"
+          cp tools/rdgenerator/secure/{runner.mjs,outputs.json,portable.py,linux.py} "$RUNNER_TEMP/rdgen-intel/"
+          node "$RUNNER_TEMP/rdgen-intel/runner.mjs" unlock
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: client-sealed-${{ matrix.source }}
+          path: ${{ runner.temp }}/rdgen-intel/input
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.plan.outputs.ref }}
+          path: source
+          sparse-checkout: |
+            res
+            appimage
+            flatpak
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          case "$FORMAT" in
+            rpm|suse) sudo apt-get install -y rpm ;;
+            arch)
+              sudo apt-get install -y zstd
+              docker pull archlinux/archlinux:base-devel ;;
+            appimage)
+              sudo apt-get install -y libarchive-tools libfuse2 python3-venv python3-apt squashfs-tools file desktop-file-utils
+              python -m pip install --only-binary=:all: Pillow==12.2.0
+              venv="$RUNNER_TEMP/appimage-venv"
+              /usr/bin/python3 -m venv --system-site-packages "$venv"
+              "$venv/bin/pip" install 'setuptools_scm<10' wheel
+              "$venv/bin/pip" install --no-build-isolation git+https://github.com/rustdesk-org/appimage-builder.git@4ea36c95c6f3e29ff3c35807c1651ba353302f21 ;;
+            flatpak)
+              sudo apt-get install -y git flatpak flatpak-builder ostree
+              flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+              git clone --quiet https://github.com/flathub/shared-modules.git source/flatpak/shared-modules
+              git -C source/flatpak/shared-modules checkout --quiet --detach 34add58f536223b780a3c9f077980cdaa51fc81f ;;
+            *) exit 1 ;;
+          esac
+      - name: Authenticate DEB, package, verify and encrypt
+        working-directory: source
+        run: node "$RUNNER_TEMP/rdgen-intel/runner.mjs" build
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: client-sealed-${{ matrix.platform }}
+          path: ${{ runner.temp }}/rdgen-intel/installer.enc
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+      - name: Clean up temporary keys and installers
         if: always()
         run: rm -rf -- "${RUNNER_TEMP:?}/rdgen-intel"

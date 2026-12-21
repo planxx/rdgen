@@ -6,7 +6,6 @@ from .catalog import REFERENCE_SWITCHES
 from .client import (
     BASIC,
     CATALOG,
-    CHOICES,
     COLORS,
     DEFAULTS,
     LANGUAGES,
@@ -17,6 +16,7 @@ from .client import (
     UNAVAILABLE,
     validate,
 )
+from .packages import OUTPUTS, SUMMARY
 
 
 def choice(label, choices, **kwargs):
@@ -53,13 +53,13 @@ def manual(label, hint):
 class IntelForm(forms.Form):
     platform = choice(
         "目标平台",
-        [(k, v if k == "macos" else f"{v} · {ext.upper()}") for k, (v, ext) in CHOICES.items()],
+        [(k, f"{label} · {kind}") for k, (label, kind) in SUMMARY.items()],
     )
     version = choice(
         "RustDesk 版本",
         [(v, v if v != "master" else "开发版 · " + PINS[v][:7]) for v in PINS],
     )
-    config_name = string("配置名称", "留空沿用应用名称", 48)
+    config_name = string("配置名称", "文件名前缀，留空沿用应用名称", 48)
     app_name = string("应用名称", "留空使用 RustDesk", 40)
     direction = choice(
         "连接方向",
@@ -281,7 +281,8 @@ def ui(form):
             "permissions": PERMISSIONS,
             "platforms": PLATFORMS,
             "colors": COLORS,
-            "targets": CHOICES,
+            "download_suffixes": {key: list(files.values()) for key, files in OUTPUTS.items()},
+            "summaries": SUMMARY,
             "versions": PINS,
         },
     }

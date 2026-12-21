@@ -9,6 +9,7 @@ import requests
 from cryptography.exceptions import InvalidTag
 from django.conf import settings
 
+from .packages import ORIGINAL, artifact, describe
 from .seal import MAX_IMAGE, open_image, seal_request
 
 WORKFLOW = "intel-mac-dmg.yml"
@@ -102,17 +103,20 @@ def available(run_id):
 
 def download(job, variant=None):
     run_id = job.github_run_id
-    old = job.status == "intel-sealed-v1"
-    chosen = "macos" if old else job.status.split(":")[1]
+    try:
+        chosen, _, _, outputs = describe(job.status)
+    except ValueError:
+        raise BuildError("任务格式无效。") from None
     target = variant or chosen
-    dual = not old and chosen == "macos"
-    if target != chosen and not (dual and target == "macos-arm64"):
-        raise BuildError("此构建未选择这个平台。")
-    if status(run_id) != "success" and not dual:
+    if target not in outputs:
+        raise BuildError("此构建未选择这个安装包。")
+    state = status(run_id)
+    if state != "success" and not (
+        len(outputs) > 1 and state in ("in_progress", "failure", "cancelled", "timed_out")
+    ):
         raise BuildError("此任务尚未成功完成。")
-    name, filename = (
-        ("intel-dmg-sealed", "installer.dmg.enc") if old else ("client-sealed-" + target, PAYLOAD)
-    )
+    name = artifact(job.status, target)
+    filename = "installer.dmg.enc" if job.status == ORIGINAL else PAYLOAD
     artifacts = _api("GET", f"runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
     matches = [a for a in artifacts if a.get("name") == name and not a.get("expired")]
     if len(matches) != 1 or type(matches[0].get("id")) is not int:

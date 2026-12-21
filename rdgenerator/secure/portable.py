@@ -1,9 +1,12 @@
 """Native packaging and architecture checks on disposable GitHub runners."""
 
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -58,6 +61,9 @@ def windows(x86):
             shutil.copy2(resource, "libs/portable/Runner.res")
     machine = 0x14C if x86 else 0x8664
     verify_pe(src / "rustdesk.exe", machine)
+    exe = src / (os.environ["APP_NAME"] + ".exe")
+    if exe.name.lower() != "rustdesk.exe":
+        (src / "rustdesk.exe").rename(exe)
     call(
         sys.executable,
         "generate.py",
@@ -66,7 +72,7 @@ def windows(x86):
         "-o",
         ".",
         "-e",
-        str(src / "rustdesk.exe"),
+        str(exe),
         cwd="libs/portable",
     )
     result = Path("target/release/rustdesk-portable-packer.exe")
@@ -74,7 +80,69 @@ def windows(x86):
     return result
 
 
-def android():
+def msi():
+    # Use the same unpacked application as the EXE, never the portable wrapper.
+    name = os.environ["APP_NAME"]
+    src = single(f"flutter/build/windows/**/runner/Release/{name}.exe").resolve()
+    verify_pe(src, 0x8664)
+    version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    numeric = re.match(r"\d+\.\d+\.\d+", version).group()
+    work = Path("res/msi")
+    call(
+        sys.executable,
+        "preprocess.py",
+        "--app-name",
+        name,
+        "--arp",
+        "-d",
+        str(src.parent),
+        "--version",
+        numeric,
+        cwd=work,
+    )
+    call("nuget", "restore", "msi.sln", "-NonInteractive", cwd=work)
+    call(
+        "msbuild",
+        "msi.sln",
+        "-p:Configuration=Release",
+        "-p:Platform=x64",
+        "/p:TargetVersion=Windows10",
+        cwd=work,
+    )
+    package = single("res/msi/Package/bin/*/Release/en-us/Package.msi")
+    with package.open("rb") as f:
+        if f.read(8) != bytes.fromhex("d0cf11e0a1b11ae1"):
+            raise ValueError("Missing MSI compound document")
+    return package
+
+
+# ABI, cargo target, NDK library directory, RustDesk script, Flutter target, ELF e_machine.
+ANDROID = {
+    "android": ("arm64-v8a", "aarch64-linux-android", "aarch64-linux-android", "arm64", "android-arm64", 183),
+    "android-x64": ("x86_64", "x86_64-linux-android", "x86_64-linux-android", "x64", "android-x64", 62),
+    "android-armv7": (
+        "armeabi-v7a",
+        "armv7-linux-androideabi",
+        "arm-linux-androideabi",
+        "arm",
+        "android-arm",
+        40,
+    ),
+}
+
+
+def verify_elf(stream, machine):
+    header = stream.read(20)
+    if (
+        header[:4] != b"\x7fELF"
+        or header[4:6] != bytes((1 if machine == 40 else 2, 1))
+        or int.from_bytes(header[18:20], "little") != machine
+    ):
+        raise ValueError("Wrong ELF architecture")
+
+
+def android(target):
+    abi, triple, runtime, script, flutter, machine = ANDROID[target]
     app = Path("flutter/android/app")
     gradle = app / "build.gradle"
     text = gradle.read_text(encoding="utf-8")
@@ -84,48 +152,74 @@ def android():
         text.replace("signingConfig signingConfigs.release", "signingConfig signingConfigs.debug"),
         encoding="utf-8",
     )
-    call("bash", "flutter/ndk_arm64.sh")
-    libs = app / "src/main/jniLibs/arm64-v8a"
+    call("bash", f"flutter/ndk_{script}.sh")
+    libs = app / "src/main/jniLibs" / abi
     libs.mkdir(parents=True, exist_ok=True)
-    shutil.copy2("target/aarch64-linux-android/release/liblibrustdesk.so", libs / "librustdesk.so")
+    shutil.copy2(Path("target") / triple / "release/liblibrustdesk.so", libs / "librustdesk.so")
     ndk = Path(os.environ["ANDROID_NDK_HOME"])
     shutil.copy2(
-        ndk / "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so",
-        libs,
+        ndk / "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib" / runtime / "libc++_shared.so", libs
     )
     call(
-        "flutter",
-        "build",
-        "apk",
-        "--release",
-        "--target-platform",
-        "android-arm64",
-        "--split-per-abi",
-        cwd="flutter",
+        "flutter", "build", "apk", "--release", "--target-platform", flutter, "--split-per-abi", cwd="flutter"
     )
-    apk = Path("flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk")
+    apk = Path(f"flutter/build/app/outputs/flutter-apk/app-{abi}-release.apk")
     with zipfile.ZipFile(apk) as package:
-        if package.testzip() or "lib/arm64-v8a/librustdesk.so" not in package.namelist():
+        if package.testzip() or "AndroidManifest.xml" not in package.namelist():
             raise ValueError("Invalid Android package")
+        for lib in ("librustdesk.so", "libc++_shared.so", "libflutter.so"):
+            with package.open(f"lib/{abi}/{lib}") as f:
+                verify_elf(f, machine)
     return apk
 
 
-def linux():
+def linux(arm):
+    # Package payloads must remain readable when installed for a non-root user.
+    # The job's private staging directory itself remains mode 0700.
+    os.umask(0o022)
+    machine, deb_arch, bundle = ("aarch64", "arm64", "arm64") if arm else ("x86_64", "amd64", "x64")
+    if platform.machine() != machine:
+        raise ValueError("Wrong Linux runner")
+    os.environ["DEB_ARCH"] = deb_arch
+    if arm:
+        script = Path("build.py")
+        text = script.read_text()
+        for original, replacement in [
+            ("build/linux/x64/release/", "build/linux/arm64/release/"),
+            ("flutter build linux --release", "flutter-elinux build linux --release"),
+        ]:
+            if original not in text:
+                raise ValueError("Unknown Flutter build layout")
+            text = text.replace(original, replacement)
+        script.write_text(text)
     call(sys.executable, "build.py", "--flutter", "--hwcodec", "--unix-file-copy-paste")
     deb = single("rustdesk-*.deb")
-    if subprocess.check_output(["dpkg-deb", "-f", deb, "Architecture"]).strip() != b"amd64":
+    if subprocess.check_output(["dpkg-deb", "-f", deb, "Architecture"]).strip() != deb_arch.encode():
         raise ValueError("Incorrect DEB architecture")
-    return deb
+    root = Path(f"flutter/build/linux/{bundle}/release/bundle")
+    for binary in ("rustdesk", "lib/librustdesk.so"):
+        with (root / binary).open("rb") as f:
+            verify_elf(f, 183 if arm else 62)
+    # The upstream AppImage and Flatpak recipes both consume data.tar.xz.
+    staging = Path(os.environ["PRIVATE_DIR"]) / "deb"
+    call("dpkg-deb", "-R", deb, staging)
+    final = staging.with_suffix(".deb")
+    call("dpkg-deb", "--root-owner-group", "-Zxz", "-b", staging, final)
+    return final
 
 
 if __name__ == "__main__":
     target = sys.argv[1]
     if target in ("windows", "windows-x86"):
         package = windows(target == "windows-x86")
-    elif target == "android":
-        package = android()
-    elif target == "linux":
-        package = linux()
+    elif target == "windows-msi":
+        package = msi()
+    elif target in ANDROID:
+        package = android(target)
+    elif target in ("linux", "linux-arm64"):
+        package = linux(target == "linux-arm64")
     else:
         raise ValueError("Unknown target")
-    shutil.copyfile(package, Path(os.environ["PRIVATE_DIR"]) / "client.bin")
+    shutil.copyfile(
+        package, Path(os.environ["PRIVATE_DIR"]) / ("client.msi" if target == "windows-msi" else "client.bin")
+    )

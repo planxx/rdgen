@@ -2,13 +2,21 @@
 
 使用 Django 管理员登录独立的 HTTPS 站点。保留既有的 `rdgen-intel` 环境、`rdgen.intel_settings`、数据库和 `intel-mac-dmg.yml` 工作流路径。升级后通过站点提交，不能将明文参数填入 Actions。
 
-| 站点选项 | 构建目标 | 交付格式 |
+| 站点选项 | 单次提交的预期输出 | 下载文件名示例 |
 |---|---|---|
-| Windows 64 位 | x86_64，Flutter | EXE，未签名 |
-| Windows 32 位 | x86，Sciter | EXE，未签名，不支持 Flutter 配色和标志 |
-| Linux | x86_64 | DEB |
-| Android | ARM64 | APK，临时测试签名，不适合跨版本覆盖更新 |
-| macOS | Intel 和 Apple 芯片并行，单次提交 | 两份 DMG，临时签名，未公证 |
+| Windows 64 位 | EXE、MSI，未签名 | `Example.exe`、`Example.msi` |
+| Windows 32 位 | Sciter EXE，未签名 | `Example.exe` |
+| Linux | x86_64、aarch64 各有 DEB、RPM、SUSE RPM、AppImage、Flatpak，另有一份 x86_64 Arch Linux 包 | `Example-suse-aarch64.rpm`、`Example-x86_64.pkg.tar.zst` 等共 11 份 |
+| Android | ARM64、x86_64 和 ARMv7，APK 临时测试签名 | `Example-aarch64.apk`、`Example-x86_64.apk`、`Example-armv7.apk` |
+| macOS | Intel 和 Apple 芯片，DMG 临时签名，未公证 | `Example-x86_64.dmg`、`Example-aarch64.dmg` |
+
+下载前缀取配置名称。留空时取应用名称，两项都留空时取 `RustDesk`。确认提交时可以预览文件名。任务编号用于区分记录和校验加密包，不写入下载文件名。历史任务重新下载也使用新命名。两个 Windows 版本的 EXE 同名，请分目录保存。
+
+`rdgenerator/secure/outputs.json` 对应上游 `bryangerlach/rdgen@41780733740e` 的文件清单。每个键关联独立的加密安装包。不要把明文文件、应用名或配置名放入公开的工件或日志。每种格式都应通过对应的打包工具生成。
+
+Linux 使用原生 x86_64 和 ARM64 两台构建机，先生成两份 DEB。后续九个任务分别验证和解密同次构建中对应架构的 DEB，使用 RustDesk 的 RPM、SUSE、PKGBUILD、AppImage 或 Flatpak 配方打包。AppImage 由 x86_64 构建机按目标架构生成。此工作流使用 Ubuntu 22.04 编译，未保证兼容更旧的 glibc。Android 的临时测试签名不适合跨构建覆盖更新。
+
+任务页只允许下载本次选择的平台和实际存在的加密包。未生成或过期的格式没有下载链接。部分任务失败时可以下载剩下的文件。新工作流与网站端需同步部署。旧记录沿用当时的交付范围。只改文件名无需重新编译，补充旧任务没有生成的格式需要新建构建。
 
 ## 使用说明
 
@@ -64,4 +72,4 @@ export DJANGO_SETTINGS_MODULE=rdgen.intel_settings
 
 ## 验收
 
-使用 Node.js 24 和测试环境变量运行 `.venv/bin/python manage.py test rdgenerator.secure.checks`。离线测试使用模拟 GitHub、编译器和磁盘镜像。在线首次构建先用测试参数，确认公开页面无明文信息，站点登录后可下载，在 Intel Mac 上执行 `hdiutil verify` 检查磁盘映像并验证客户端。原来的 Run workflow 明文表单不再用于此工作流。
+使用 Node.js 24 和测试环境变量运行 `.venv/bin/python manage.py test rdgenerator.secure.checks`。离线测试使用模拟 GitHub、编译器和磁盘镜像。在线验收请依次提交各平台，核对任务页的架构、文件数、下载文件名及安装包内容，并在相应设备上试装。原来的 Run workflow 明文表单不再用于此工作流。

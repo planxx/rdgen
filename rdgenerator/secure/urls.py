@@ -1,7 +1,5 @@
 """Isolated staff-only URLs. Do not mount the legacy generator or upload callbacks here."""
 
-import re
-
 from django.conf import settings
 from django.contrib.admin import AdminSite
 from django.db.models import Q
@@ -16,10 +14,10 @@ from django.views.decorators.http import require_GET, require_http_methods
 from rdgenerator.models import GithubRun
 
 from . import art, github
-from .client import CHOICES, TARGETS
+from .client import TARGETS
 from .forms import IntelForm, ui
+from .packages import ORIGINAL, PREFIX, PREVIOUS, SUMMARY, artifact, caption, describe
 
-JOB_TYPE = "intel-sealed-v1"
 LABELS = {
     "queued": "等待运行",
     "in_progress": "正在构建",
@@ -33,39 +31,31 @@ LABELS = {
     "skipped": "已跳过",
     "action_required": "需要审批",
 }
-PREFIX = "sealed-v2:"
-JOBS = Q(status=JOB_TYPE) | Q(status__startswith=PREFIX)
-
-
-def info(job):
-    if job.status == JOB_TYPE:
-        return ("macos", "1.5.5", "Intel-Mac")
-    parts = job.status.split(":")
-    if len(parts) != 4 or parts[1] not in TARGETS or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", parts[3]):
-        raise Http404
-    return parts[1:]
+JOBS = Q(status=ORIGINAL) | Q(status__startswith=PREVIOUS) | Q(status__startswith=PREFIX)
+ACTIVE = ("queued", "in_progress", "requested", "pending", "waiting")
 
 
 def details(job, variant=None):
-    target, version, name = info(job)
-    dual = target == "macos" and job.status != JOB_TYPE
-    if variant is not None:
-        if not dual or variant not in ("macos", "macos-arm64"):
-            raise Http404
-        target = variant
-    title, ext = CHOICES[target] if dual and not variant else TARGETS[target]
-    suffix = ("-intel" if target == "macos" else "-arm64") if dual else ""
-    if dual and not variant:
-        title = "macOS · Intel 和 Apple 芯片"
+    try:
+        target, version, name, outputs = describe(job.status)
+    except ValueError:
+        raise Http404 from None
+    if variant is not None and (variant not in outputs or job.status == ORIGINAL):
+        raise Http404
+    if len(outputs) > 1:
+        title, kind = SUMMARY[target]
+    else:
+        title, ext = TARGETS[target]
+        kind = ext.upper()
     return {
-        "dual": dual,
         "platform": target,
         "target": title,
         "version": version,
         "title": name,
-        "kind": ext.upper(),
+        "kind": kind,
         "run_id": job.github_run_id,
-        "name": f"{name}{suffix}-{job.github_run_id}.{ext}",
+        "name": name + outputs[variant or target],
+        "outputs": outputs,
     }
 
 
@@ -96,11 +86,15 @@ class IntelSite(AdminSite):
     def get_urls(self):
         return [
             path("jobs/<int:run_id>/", self.admin_view(self.job), name="intel_job"),
-            path("jobs/<int:run_id>/download/", self.admin_view(self.download), name="intel_download"),
+            path(
+                "jobs/<int:run_id>/download/",
+                self.admin_view(self.download),
+                name="intel_download",
+            ),
             path(
                 "jobs/<int:run_id>/download/<slug:variant>/",
                 self.admin_view(self.download),
-                name="mac_download",
+                name="package_download",
             ),
             *super().get_urls(),
         ]
@@ -172,18 +166,33 @@ class IntelSite(AdminSite):
         return get_object_or_404(GithubRun.objects.filter(JOBS), github_run_id=run_id)
 
     def _detail(self, request, run_id, state, error, code=200):
-        job = details(self._lookup(run_id))
+        record = self._lookup(run_id)
+        job = details(record)
         packages = []
-        if job["dual"] and state not in ("queued", "pending", "requested", "waiting", "unknown"):
+        label = LABELS.get(state, "待确认")
+        if state == "success" or (
+            len(job["outputs"]) > 1 and state in ("in_progress", "failure", "cancelled", "timed_out")
+        ):
             try:
                 names = github.available(run_id)
-                for platform, label in [("macos", "Intel · x86_64"), ("macos-arm64", "Apple 芯片 · ARM64")]:
-                    packages.append((platform, label, "client-sealed-" + platform in names))
             except github.BuildError as err:
                 error = str(err)
-        label = LABELS.get(state, "待确认")
-        if state in ("failure", "cancelled", "timed_out") and any(p[2] for p in packages):
-            label = "部分完成"
+            else:
+                for variant, suffix in job["outputs"].items():
+                    packages.append(
+                        {
+                            "variant": variant,
+                            "caption": caption(variant, suffix),
+                            "done": artifact(record.status, variant) in names,
+                            "filename": job["title"] + suffix,
+                        }
+                    )
+                done = sum(p["done"] for p in packages)
+                if state not in ACTIVE:
+                    if done and done < len(packages):
+                        label = "部分完成"
+                    elif state == "success" and not done:
+                        label = "安装包已过期或不可用"
         return TemplateResponse(
             request,
             "intel_job.html",
@@ -195,8 +204,8 @@ class IntelSite(AdminSite):
                 "label": label,
                 "run_id": run_id,
                 "error": error,
-                "active": state in ("queued", "in_progress", "requested", "pending", "waiting"),
-                "ready": state == "success",
+                "active": state in ACTIVE,
+                "ready": sum(p["done"] for p in packages),
                 "log_url": f"https://github.com/{settings.RDGEN_REPO}/actions/runs/{run_id}",
             },
             status=code,

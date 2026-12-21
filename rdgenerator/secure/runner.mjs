@@ -22,23 +22,36 @@ const versions = new Map(Object.entries({
   "1.5.0": "fada664df7a294d1d1a9ca3e7cd3637069122f17",
   "master": "51e32937abebe71d2c797188e14c411c8791a03b"
 }));
+// Only IDs from this checkout can select a runner, artifact, or result key.
+// Source preferences (including the name) are never written to a job output.
+const outputs = JSON.parse(readFileSync(new URL('./outputs.json', import.meta.url)));
 const systems = new Map([
   ['macos','macos-26-intel'], ['macos-arm64','macos-26'],
   ['windows','windows-2022'], ['windows-x86','windows-2022'],
-  ['linux','ubuntu-22.04'], ['android','ubuntu-24.04'],
+  ['linux','ubuntu-22.04'], ['linux-arm64','ubuntu-22.04-arm'],
+  ['android','ubuntu-24.04'], ['android-x64','ubuntu-24.04'], ['android-armv7','ubuntu-24.04'],
 ]);
 function choices(doc) {
   const selected = doc.fields.platform ?? 'macos';
-  if (selected === 'macos-arm64') throw Error();
-  return selected === 'macos' ? ['macos','macos-arm64'] : [selected];
+  if (!Object.hasOwn(outputs,selected)) throw Error();
+  return Object.keys(outputs[selected]);
 }
 function plan(doc, platform) {
-  if (!choices(doc).includes(platform)) throw Error();
+  if (!choices(doc).includes(platform) || platform === 'windows-msi') throw Error();
   const version = doc.fields.version ?? '1.5.5';
-  const ref = versions.get(version), os = systems.get(platform);
-  if (!ref || !os) throw Error();
+  const ref = versions.get(version);
+  if (!ref) throw Error();
+  const os = systems.get(platform);
+  if (!os) {
+    const match = /^(linux(?:-arm64)?)-(rpm|suse|arch|appimage|flatpak)$/.exec(platform);
+    if (!match) throw Error();
+    const [,source,format] = match;
+    // The upstream AppImage builder runs on x86_64 for both targets.
+    return {platform,ref,source,format,os:format === 'appimage' ? 'ubuntu-22.04' : systems.get(source)};
+  }
   const modern = platform === 'macos-arm64' && !['1.5.0','1.5.1'].includes(version);
-  return {platform, ref, os, flutter:modern ? '3.44.9' : '3.24.5', bridge:modern ? '3.44.9' : '3.22.3'};
+  const bridgeId = platform.startsWith('macos') ? platform : doc.fields.platform;
+  return {platform, ref, os, bridgeId, flutter:modern ? '3.44.9' : '3.24.5', bridge:modern ? '3.44.9' : '3.22.3'};
 }
 function resultDomain(target) {
   return domain((target === 'macos' ? 'dmg/' : 'package/' + target + '/') + env.GITHUB_RUN_ID);
@@ -74,13 +87,19 @@ function unlock(planning) {
   const requestKey = derive(requestAAD);
   const doc = unpack(bytes, requestKey);
   if (planning) {
-    const include = choices(doc).map(p => plan(doc,p));
-    const route = {platform: include[0].platform, ref: include[0].ref, matrix:JSON.stringify({include})};
+    const targets = choices(doc).filter(t => t !== 'windows-msi').map(p => plan(doc,p));
+    const include = targets.filter(t => !t.source);
+    const bridges = include.filter(t => t.platform === t.bridgeId);
+    const packages = targets.filter(t => t.source);
+    const route = {platform:include[0].platform, ref:include[0].ref, matrix:JSON.stringify({include}),
+      bridges:JSON.stringify({include:bridges}), packages:JSON.stringify({include:packages})};
     for (const [key, value] of Object.entries(route)) appendFileSync(env.GITHUB_OUTPUT, key+'='+value+'\n');
   } else {
     const job = plan(doc,env.RDGEN_TARGET);
     if (job.ref !== env.RDGEN_REF) throw Error();
-    const keys = Buffer.concat([requestKey, derive(resultDomain(job.platform))]);
+    const extra = job.source || (job.platform === 'windows' && 'windows-msi');
+    const keys = Buffer.concat([requestKey, derive(resultDomain(job.platform)),
+      ...(extra ? [derive(resultDomain(extra))] : [])]);
     writeFileSync(keysPath, keys, { mode: 0o600, flag: 'wx' });
     keys.fill(0);
   }
@@ -142,18 +161,38 @@ let stage = 'authentication (check protected environment key, master branch, 6h 
 async function build() {
   const keys = readFileSync(keysPath);
   rmSync(keysPath);
-  if (keys.length !== 64) throw Error();
   const doc = unpack(requestBytes(), keys.subarray(0, 32));
-  const {platform,ref} = plan(doc,env.RDGEN_TARGET);
-  if (platform !== env.RDGEN_TARGET || ref !== env.RDGEN_REF) throw Error();
+  const {platform,ref,source,format} = plan(doc,env.RDGEN_TARGET);
+  if (platform !== env.RDGEN_TARGET || ref !== env.RDGEN_REF ||
+      keys.length !== (source || platform === 'windows' ? 96 : 64)) throw Error();
   const privateDir = tool('private');
   mkdirSync(privateDir, {mode: 0o700});
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const opts = { APP_NAME: doc.fields.app_name || 'RustDesk', PRIVATE_DIR: privateDir };
+  if (source) {
+    stage = 'authenticated Linux package input';
+    const path = tool('input/installer.enc');
+    const size = statSync(path).size;
+    if (size <= 28 || size > 512 * 1024 * 1024 + 28) throw Error();
+    const data = readFileSync(path);
+    const dec = createDecipheriv(cipherName,keys.subarray(64),data.subarray(0,12),tagOptions);
+    dec.setAAD(resultDomain(source));
+    dec.setAuthTag(data.subarray(-16));
+    const plain = Buffer.concat([dec.update(data.subarray(12,-16)),dec.final()]);
+    writeFileSync(join(privateDir,'input.deb'),plain,{mode:0o600,flag:'wx'});
+    plain.fill(0);
+    stage = 'Linux ' + format + ' packaging and verification';
+    run(python, ['-I', tool('linux.py'), source, format], undefined, opts);
+    stage = 'Linux package encryption';
+    await sealImage(join(privateDir,'client.bin'),tool('installer.enc'),keys.subarray(32,64),resultDomain(platform));
+    keys.fill(0);
+    return;
+  }
   stage = 'encrypted brand images';
   await artwork(doc.art,privateDir);
   stage = 'client configuration';
-  const python = process.platform === 'win32' ? 'python' : 'python3';
-  run(python, ['-I', tool('client.py')], JSON.stringify({...doc.fields, platform}));
-  const opts = { APP_NAME: doc.fields.app_name || 'RustDesk', PRIVATE_DIR: privateDir };
+  const profile = platform.startsWith('macos') ? platform : doc.fields.platform;
+  run(python, ['-I', tool('client.py')], JSON.stringify({...doc.fields, platform:profile}));
   stage = 'RustDesk compilation';
   console.log('Building client. Detailed compiler output stays off the public log.');
   let filename = 'client.bin';
@@ -169,7 +208,14 @@ async function build() {
     run(python,['-I',tool('portable.py'),platform],undefined,opts);
   }
   stage = 'installer encryption';
-  await sealImage(join(privateDir, filename), tool('installer.enc'), keys.subarray(32),resultDomain(platform));
+  await sealImage(join(privateDir, filename), tool('installer.enc'), keys.subarray(32,64),resultDomain(platform));
+  if (platform === 'windows') {
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, "primary=ready\n");
+    stage = 'Windows MSI packaging and verification';
+    run(python,['-I',tool('portable.py'),'windows-msi'],undefined,opts);
+    mkdirSync(tool('msi'),{mode:0o700});
+    await sealImage(join(privateDir,'client.msi'),tool('msi/installer.enc'),keys.subarray(64),resultDomain('windows-msi'));
+  }
   keys.fill(0);
 }
 

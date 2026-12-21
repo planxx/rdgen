@@ -97,7 +97,9 @@ svg{width:18px;height:18px;flex-shrink:0;fill:none;stroke:currentColor;stroke-wi
 .studio dialog{max-width:min(440px,90vw);padding:24px}
 .studio dialog::backdrop{background:rgb(2 15 47/.48)}
 .studio dialog .actions,.studio .account .actions{justify-content:flex-end;margin-top:24px;gap:20px}
-.studio #confirm-target{overflow-wrap:anywhere}
+.studio #confirm-target{overflow-wrap:anywhere;max-height:34vh;overflow:auto}
+.studio #confirm-target small,.job .package small{font-family:inherit;font-size:13px;font-variant-numeric:tabular-nums}
+.job .package small{text-align:center;overflow-wrap:anywhere}
 [hidden]{display:none!important}
 .login-shell{display:grid;place-items:center;min-height:100vh;min-height:100svh;padding:30px 0}
 .login-grid{width:min(1080px,100%);display:grid;grid-template-columns:45% 55%;border-radius:19px;background:white;overflow:hidden;box-shadow:0 6px 28px #173f8516,0 4px 8px #215fad0c}

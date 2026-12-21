@@ -23,6 +23,7 @@ from rdgenerator.models import GithubRun
 from . import art, github
 from .client import CATALOG, DEFAULTS, OPTIONS, PERMISSIONS, PINS, TARGETS, validate
 from .forms import IntelForm
+from .packages import OUTPUTS
 from .seal import open_image, seal_request
 
 REPO = "sample/rdgen"
@@ -80,7 +81,13 @@ class PrivateBuildTests(TestCase):
         self.work.mkdir()
         self.event = self.root / "event.json"
         self.key = settings.RDGEN_BUILD_KEY
-        for name in ("runner.mjs", "client.py", "catalog.py", "branding.py"):
+        for name in (
+            "runner.mjs",
+            "outputs.json",
+            "client.py",
+            "catalog.py",
+            "branding.py",
+        ):
             shutil.copy(Path(__file__).with_name(name), self.work / name)
         # Only replace build.py and DMG packaging on Linux. Real validation, source patch,
         # Node encryption, Python decryption and HTTP download views are exercised.
@@ -191,7 +198,9 @@ class PrivateBuildTests(TestCase):
         self.assertNotContains(login, "重新登录")
         self.assertFalse(login.wsgi_request.user.is_authenticated)
         self.assertRedirects(
-            self.client.get("/", secure=True), "/login/?next=/", fetch_redirect_response=False
+            self.client.get("/", secure=True),
+            "/login/?next=/",
+            fetch_redirect_response=False,
         )
 
     def test_logout_requires_post_and_csrf(self):
@@ -325,6 +334,8 @@ class PrivateBuildTests(TestCase):
                 self.assertTrue(form.is_valid(), (name, value, form.errors))
         for invalid in (
             {"app_name": "bad/path"},
+            {"config_name": "../bad"},
+            {"config_name": "bad\r\nname"},
             {"idle_minutes": "65536"},
             {"public_key": "private"},
             {"id_server": "id.example.test"},
@@ -371,9 +382,193 @@ class PrivateBuildTests(TestCase):
                 }
             )
 
+    def test_upstream_package_names(self):
+        formats = {
+            "windows": [".exe", ".msi"],
+            "windows-x86": [".exe"],
+            "macos": ["-x86_64.dmg", "-aarch64.dmg"],
+            "android": ["-aarch64.apk", "-x86_64.apk", "-armv7.apk"],
+            "linux": [
+                f"-{arch}.{extension}"
+                for arch in ("x86_64", "aarch64")
+                for extension in ("deb", "rpm", "AppImage", "flatpak")
+            ]
+            + ["-suse-x86_64.rpm", "-suse-aarch64.rpm", "-x86_64.pkg.tar.zst"],
+        }
+        self.assertEqual(formats.keys(), OUTPUTS.keys())
+        for platform, suffixes in formats.items():
+            self.assertCountEqual(OUTPUTS[platform].values(), suffixes)
+
+    def test_download_headers_and_preview(self):
+        preview = self.client.get("/", secure=True).context_data["ui"]["download_suffixes"]
+        self.assertEqual(preview, {key: list(files.values()) for key, files in OUTPUTS.items()})
+        run = RUN_ID
+        for config, app, stem in (
+            ("Office_1", "Demo", "Office_1"),
+            ("", "Demo", "Demo"),
+            ("", "", "RustDesk"),
+        ):
+            for platform, files in OUTPUTS.items():
+                run += 1
+                form = dict(DEFAULTS, platform=platform, config_name=config, app_name=app)
+                with patch.object(github, "dispatch", return_value=(secrets.token_hex(32), run)):
+                    start = self.client.post("/", form, secure=True)
+                    self.assertEqual(start.url, f"/jobs/{run}/")
+                with (
+                    patch.object(github, "status", return_value="success"),
+                    patch.object(
+                        github,
+                        "available",
+                        return_value={"client-sealed-" + k for k in files},
+                    ),
+                ):
+                    page = self.client.get(start.url, secure=True)
+                self.assertContains(page, f"#{run}")
+                for variant, suffix in files.items():
+                    name = stem + suffix
+                    self.assertContains(page, name)
+                    selected = variant if len(files) > 1 else None
+                    url = start.url + "download/" + (selected + "/" if selected else "")
+                    self.assertContains(page, url)
+                    with patch.object(github, "download", return_value=io.BytesIO(MARKER)) as download:
+                        result = self.client.get(url, secure=True)
+                    job, actual = download.call_args.args
+                    self.assertEqual((job.github_run_id, actual), (run, selected))
+                    self.assertEqual(result["Content-Disposition"], f'attachment; filename="{name}"')
+                    self.assertEqual(b"".join(result.streaming_content), MARKER)
+                    result.close()
+                self.assertEqual(
+                    self.client.get(start.url + "download/invalid/", secure=True).status_code,
+                    404,
+                )
+
+    def test_old_one_file_linux(self):
+        GithubRun.objects.create(uuid="a" * 64, status="sealed-v2:linux:1.5.5:Demo", github_run_id=RUN_ID)
+        with (
+            patch.object(github, "status", return_value="success"),
+            patch.object(github, "available", return_value={"client-sealed-linux"}),
+        ):
+            r = self.client.get(f"/jobs/{RUN_ID}/", secure=True)
+        self.assertContains(r, "Demo-x86_64.deb")
+        self.assertNotContains(r, "部分完成")
+        self.assertNotContains(r, ".rpm")
+
+    def test_partial_linux_delivery(self):
+        GithubRun.objects.create(uuid="a" * 64, status="sealed-v3:linux:1.5.5:Demo", github_run_id=RUN_ID)
+        names = {
+            "client-sealed-linux",
+            "client-sealed-linux-arm64-suse",
+            "client-sealed-windows",
+        }
+        for state in ("in_progress", "failure"):
+            with (
+                patch.object(github, "status", return_value=state),
+                patch.object(github, "available", return_value=names),
+            ):
+                r = self.client.get(f"/jobs/{RUN_ID}/", secure=True)
+            self.assertContains(r, "2 / 11")
+            self.assertContains(r, "Demo-suse-aarch64.rpm")
+            self.assertContains(r, "Demo-x86_64.deb")
+            self.assertContains(r, "正在构建" if state == "in_progress" else "部分完成")
+            self.assertNotContains(r, "download/linux-arm64-rpm/")
+            self.assertNotContains(r, ".exe")
+            self.assertEqual(
+                self.client.get(f"/jobs/{RUN_ID}/download/windows/", secure=True).status_code,
+                404,
+            )
+
+    def test_android_abis_and_windows_x86(self):
+        (self.work / "portable.py").write_text(
+            "import os,sys,pathlib\n"
+            '(pathlib.Path(os.environ["PRIVATE_DIR"])/"client.bin").write_bytes(sys.argv[1].encode())\n'
+        )
+        manifest = self.root / "flutter/android/app/src/main/AndroidManifest.xml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('android:label="RustDesk"')
+        config = self.root / "libs/hbb_common/src/config.rs"
+        original = config.read_bytes()
+        for platform in ("android", "windows-x86"):
+            salt, token = seal_request(dict(DEFAULTS, platform=platform), self.key, REPO)
+            for variant in OUTPUTS[platform]:
+                config.write_bytes(original)
+                self.run_step("unlock", token, target=variant)
+                self.run_step("build", token, target=variant)
+                blob = self.work / github.PAYLOAD
+                data = blob.read_bytes()
+                blob.unlink()
+                with open_image(io.BytesIO(data), len(data), self.key, REPO, salt, RUN_ID, variant) as f:
+                    self.assertEqual(f.read(), variant.encode())
+
+    def test_all_build_plans_and_linux_repackaging(self):
+        (self.work / "portable.py").write_text(
+            'import os,shutil,sys\nshutil.copyfile("fake.bin",os.path.join(os.environ["PRIVATE_DIR"],"client.msi" if sys.argv[1]=="windows-msi" else "client.bin"))\n'
+        )
+        (self.work / "linux.py").write_text(
+            'import os,sys,pathlib\nd=pathlib.Path(os.environ["PRIVATE_DIR"])\n'
+            'data=(d/"input.deb").read_bytes()\nassert data==pathlib.Path("fake.bin").read_bytes()\n'
+            '(d/"client.bin").write_bytes(data+sys.argv[2].encode())\n'
+        )
+        for platform, expected in OUTPUTS.items():
+            salt, token = seal_request(dict(DEFAULTS, platform=platform), self.key, REPO)
+            self.run_step("plan", token)
+            plan = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+            builds = json.loads(plan["matrix"])["include"]
+            extra = json.loads(plan["packages"])["include"]
+            bridges = json.loads(plan["bridges"])["include"]
+            self.assertEqual(
+                [m["platform"] for m in bridges],
+                list(dict.fromkeys(m["bridgeId"] for m in builds)),
+            )
+            generated = [job["platform"] for job in builds + extra]
+            if platform == "windows":
+                generated.append("windows-msi")
+            self.assertCountEqual(generated, expected)
+            if platform != "linux":
+                continue
+            self.assertEqual([b["os"] for b in builds], ["ubuntu-22.04", "ubuntu-22.04-arm"])
+            blob = self.work / github.PAYLOAD
+            deliveries = {}
+            config = self.root / "libs/hbb_common/src/config.rs"
+            original = config.read_bytes()
+            (self.work / "input").mkdir()
+            for job in builds + extra:
+                config.write_bytes(original)  # each runner gets its own checkout
+                target = job["platform"]
+                if "source" in job:
+                    (self.work / "input" / github.PAYLOAD).write_bytes(deliveries[job["source"]])
+                self.run_step("unlock", token, target=target)
+                self.run_step("build", token, target=target)
+                payload = deliveries[target] = blob.read_bytes()
+                blob.unlink()
+                with open_image(
+                    io.BytesIO(payload),
+                    len(payload),
+                    self.key,
+                    REPO,
+                    salt,
+                    RUN_ID,
+                    target,
+                ) as f:
+                    self.assertEqual(f.read(), self.plain + job.get("format", "").encode())
+                self.assertNotIn(MARKER, payload)
+            (self.work / "input" / github.PAYLOAD).write_bytes(deliveries["linux"])
+            self.run_step("unlock", token, target="linux-arm64-suse")
+            self.run_step("build", token, target="linux-arm64-suse", ok=False)
+            self.assertFalse(blob.exists())
+
+    def test_original_intel_download(self):
+        GithubRun.objects.create(uuid="a" * 64, status="intel-sealed-v1", github_run_id=RUN_ID)
+        with patch.object(github, "download", return_value=io.BytesIO(MARKER)):
+            response = self.client.get(f"/jobs/{RUN_ID}/download/", secure=True)
+        self.assertEqual(
+            response["Content-Disposition"],
+            'attachment; filename="Intel-Mac-x86_64.dmg"',
+        )
+        response.close()
+
     def test_non_mac_archive(self):
         (self.work / "portable.py").write_text(
-            'import os,shutil\nshutil.copyfile("fake.bin",os.path.join(os.environ["PRIVATE_DIR"],"client.bin"))\n'
+            'import os,shutil,sys\nshutil.copyfile("fake.bin",os.path.join(os.environ["PRIVATE_DIR"],"client.msi" if sys.argv[1]=="windows-msi" else "client.bin"))\n'
         )
         fields = dict(DEFAULTS, platform="windows", version="1.5.3", wallpaper="Y")
         salt, token = seal_request(fields, self.key, REPO)
@@ -387,6 +582,9 @@ class PrivateBuildTests(TestCase):
         self.run_step("build", token, target="windows", ver="1.5.3")
         blob = (self.work / github.PAYLOAD).read_bytes()
         with open_image(io.BytesIO(blob), len(blob), self.key, REPO, salt, RUN_ID, "windows") as f:
+            self.assertEqual(f.read(), self.plain)
+        msi = (self.work / "msi" / github.PAYLOAD).read_bytes()
+        with open_image(io.BytesIO(msi), len(msi), self.key, REPO, salt, RUN_ID, "windows-msi") as f:
             self.assertEqual(f.read(), self.plain)
         with self.assertRaises(InvalidTag):
             open_image(io.BytesIO(blob), len(blob), self.key, REPO, salt, RUN_ID, "linux")
@@ -420,10 +618,16 @@ class PrivateBuildTests(TestCase):
             (self.root / "build.py").write_text(build_script)
             self.run_step("unlock", token, target=target)
             self.run_step("build", token, target=target)
-            self.assertIn(f"MACOSX_DEPLOYMENT_TARGET={version} ", (self.root / "build.py").read_text())
+            self.assertIn(
+                f"MACOSX_DEPLOYMENT_TARGET={version} ",
+                (self.root / "build.py").read_text(),
+            )
             self.assertEqual((mac / "Podfile").read_text().strip(), f"platform :osx, '{version}'")
             self.assertEqual(project.read_text().count(f"MACOSX_DEPLOYMENT_TARGET = {version};"), 2)
-            self.assertIn(f'osx_minimum_system_version = "{version}"', (self.root / "Cargo.toml").read_text())
+            self.assertIn(
+                f'osx_minimum_system_version = "{version}"',
+                (self.root / "Cargo.toml").read_text(),
+            )
             artifact = self.work / github.PAYLOAD
             data = artifact.read_bytes()
             artifact.unlink()
@@ -436,7 +640,11 @@ class PrivateBuildTests(TestCase):
         GithubRun.objects.create(uuid=salt, status="sealed-v2:macos:1.5.5:Test", github_run_id=RUN_ID)
         with (
             patch.object(github, "status", return_value="success"),
-            patch.object(github, "available", return_value={"client-sealed-" + k for k in packages}),
+            patch.object(
+                github,
+                "available",
+                return_value={"client-sealed-" + k for k in packages},
+            ),
         ):
             page = self.client.get("/jobs/123456/", secure=True)
             self.assertContains(page, "构建成功")
@@ -449,6 +657,8 @@ class PrivateBuildTests(TestCase):
             page = self.client.get("/jobs/123456/", secure=True)
             self.assertContains(page, "/download/macos-arm64/")
             self.assertNotContains(page, "/download/macos/")
+            self.assertContains(page, "Test-aarch64.dmg")
+            self.assertNotContains(page, "Test-x86_64.dmg")
             self.assertEqual(
                 self.client.get("/jobs/123456/download/linux/", secure=True).status_code,
                 404,
@@ -572,6 +782,7 @@ class PrivateBuildTests(TestCase):
             r = self.client.get(start.url + "download/", secure=True)
             self.assertEqual(r.status_code, 200)
             self.assertIn("no-store", r["Cache-Control"])
+            self.assertEqual(r["Content-Disposition"], 'attachment; filename="RustDesk-x86_64.dmg"')
             self.assertEqual(b"".join(r.streaming_content), self.plain)
             self.assertNotIn("headers", storage_client.get.call_args.kwargs)
             self.assertFalse(storage_client.get.call_args.kwargs["allow_redirects"])

@@ -1,0 +1,31 @@
+{
+  "windows": {
+    "windows": ".exe",
+    "windows-msi": ".msi"
+  },
+  "windows-x86": {
+    "windows-x86": ".exe"
+  },
+  "linux": {
+    "linux": "-x86_64.deb",
+    "linux-rpm": "-x86_64.rpm",
+    "linux-suse": "-suse-x86_64.rpm",
+    "linux-arch": "-x86_64.pkg.tar.zst",
+    "linux-arm64": "-aarch64.deb",
+    "linux-arm64-rpm": "-aarch64.rpm",
+    "linux-arm64-suse": "-suse-aarch64.rpm",
+    "linux-appimage": "-x86_64.AppImage",
+    "linux-arm64-appimage": "-aarch64.AppImage",
+    "linux-flatpak": "-x86_64.flatpak",
+    "linux-arm64-flatpak": "-aarch64.flatpak"
+  },
+  "android": {
+    "android": "-aarch64.apk",
+    "android-x64": "-x86_64.apk",
+    "android-armv7": "-armv7.apk"
+  },
+  "macos": {
+    "macos": "-x86_64.dmg",
+    "macos-arm64": "-aarch64.dmg"
+  }
+}
