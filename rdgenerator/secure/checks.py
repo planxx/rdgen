@@ -21,7 +21,7 @@ from django.test import Client, TestCase, override_settings
 from rdgenerator.models import GithubRun
 
 from . import art, github
-from .client import CATALOG, DEFAULTS, OPTIONS, PINS, TARGETS, validate
+from .client import CATALOG, DEFAULTS, OPTIONS, PERMISSIONS, PINS, TARGETS, validate
 from .forms import IntelForm
 from .seal import open_image, seal_request
 
@@ -30,6 +30,9 @@ RUN_ID = 123456
 FIELDS = dict(
     DEFAULTS,
     app_name="PrivateClient",
+    platform="macos",
+    auto_close="Y",
+    lan_discovery="N",
     id_server="id.example.test:21116",
     public_key=base64.b64encode(bytes(range(32))).decode(),
     api_server="https://api.example.test",
@@ -62,7 +65,9 @@ def response(value):
 
 
 @override_settings(
-    RDGEN_REPO=REPO, RDGEN_BUILD_KEY=secrets.token_hex(32), GHBEARER="github_pat_" + secrets.token_hex(24)
+    RDGEN_REPO=REPO,
+    RDGEN_BUILD_KEY=secrets.token_hex(32),
+    GHBEARER="github_pat_" + secrets.token_hex(24),
 )
 class PrivateBuildTests(TestCase):
     def setUp(self):
@@ -116,7 +121,11 @@ class PrivateBuildTests(TestCase):
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_EVENT_PATH": str(self.event),
         }
-        env.update(RDGEN_TARGET=target, RDGEN_REF=PINS[ver], GITHUB_OUTPUT=str(self.root / "outputs"))
+        env.update(
+            RDGEN_TARGET=target,
+            RDGEN_REF=PINS[ver],
+            GITHUB_OUTPUT=str(self.root / "outputs"),
+        )
         if step in ("unlock", "plan"):
             env["RDGEN_BUILD_KEY"] = self.key if key is None else key
         p = subprocess.run(
@@ -165,7 +174,9 @@ class PrivateBuildTests(TestCase):
         self.admin.set_password(password)
         self.admin.save()
         page = self.client.post(
-            "/login/", {"username": self.admin.username, "password": password, "next": "/"}, secure=True
+            "/login/",
+            {"username": self.admin.username, "password": password, "next": "/"},
+            secure=True,
         )
         self.assertEqual(page.status_code, 302)
         self.assertTrue(self.client.cookies[settings.SESSION_COOKIE_NAME]["secure"])
@@ -191,6 +202,95 @@ class PrivateBuildTests(TestCase):
             )
         self.assertEqual(r.status_code, 302)
 
+    def test_reference_initials(self):
+        form = IntelForm()
+        for f in form.fields.values():
+            choices = dict(getattr(f, "choices", []))
+            self.assertNotIn("keep", choices)
+            if set(choices) == {"Y", "N"}:
+                self.assertEqual(set(choices.values()), {"允许", "禁止"})
+        self.assertEqual(form.initial["platform"], "windows")
+        self.assertEqual(form.initial["version"], "1.5.5")
+        self.assertEqual(form.initial["app_name"], "")
+        self.assertEqual(form.initial["theme"], "system")
+        self.assertEqual(form.initial["view_style"], "original")
+        self.assertEqual(form.initial["image_quality"], "balanced")
+        self.assertEqual(form.initial["language"], "default")
+        self.assertEqual(dict(form.fields["no_update"].choices)["N"], "允许")
+        self.assertEqual(dict(form.fields["disable_settings"].choices)["N"], "允许")
+        self.assertEqual(dict(form.fields["disable_installation"].choices)["N"], "允许")
+        page = self.client.get("/", secure=True)
+        self.assertNotContains(page, '<option value="keep"')
+        self.assertContains(page, "Fix connection delay when using third-party API")
+        self.assertNotContains(page, 'name="delayFix"')
+        self.assertNotContains(page, "沿用客户端设置")
+        with self.assertRaises(ValueError):
+            validate({"delayFix": "Y"})
+
+    def test_compiled_policy(self):
+        app, profile = validate({})
+        self.assertEqual(app, "RustDesk")
+        self.assertEqual(profile["DEFAULT_SETTINGS"], {"verification-method": "use-both-passwords"})
+        expected = {
+            "approve-mode": "password-click",
+            "direct-server": "N",
+            "enable-lan-discovery": "Y",
+            "allow-auto-disconnect": "N",
+            "access-mode": "custom",
+            "allow-remove-wallpaper": "Y",
+        }
+        expected.update({k: "N" if f == "remote_config" else "Y" for f, k in PERMISSIONS.items()})
+        self.assertEqual(profile["OVERWRITE_SETTINGS"], expected)
+        self.assertEqual(len(PERMISSIONS), 12)
+        self.assertNotIn("HARD_SETTINGS", profile)
+        for target in TARGETS:
+            profile = validate({"platform": target})[1]["OVERWRITE_SETTINGS"]
+            for k in ("enable-block-input", "enable-remote-printer"):
+                self.assertEqual(k in profile, target.startswith("windows"))
+            self.assertEqual(
+                "allow-remove-wallpaper" in profile,
+                target in ("linux", "windows", "windows-x86"),
+            )
+            self.assertEqual(profile["allow-remote-config-modification"], "N")
+        for preset, choice in [("full", "Y"), ("view", "N")]:
+            profile = validate({"permission_mode": preset})[1]["OVERWRITE_SETTINGS"]
+            self.assertTrue(all(profile[k] == choice for k in PERMISSIONS.values()))
+
+    def test_explicit_choices_and_stale_forms(self):
+        data = dict(
+            DEFAULTS,
+            disable_installation="Y",
+            disable_settings="Y",
+            wallpaper="N",
+            auto_close="Y",
+            idle_minutes="19",
+            terminal="N",
+            direct_ip="Y",
+            lan_discovery="N",
+        )
+        form = IntelForm(data)
+        self.assertTrue(form.is_valid(), form.errors)
+        compiled = validate(form.cleaned_data)[1]
+        self.assertEqual(
+            compiled["HARD_SETTINGS"],
+            {"disable-settings": "Y", "disable-installation": "Y"},
+        )
+        rules = compiled["OVERWRITE_SETTINGS"]
+        for key, value in [
+            ("auto-disconnect-timeout", "19"),
+            ("allow-auto-disconnect", "Y"),
+            ("enable-terminal", "N"),
+            ("allow-remove-wallpaper", "N"),
+            ("direct-server", "Y"),
+            ("enable-lan-discovery", "N"),
+        ]:
+            self.assertEqual(rules[key], value)
+        self.assertFalse(IntelForm(dict(data, idle_minutes="0")).is_valid())
+        self.assertFalse(IntelForm(dict(data, permission_mode="keep")).is_valid())
+        self.assertFalse(IntelForm(dict(data, keyboard="keep")).is_valid())
+        self.assertFalse(IntelForm(dict(DEFAULTS, default_settings="enable-terminal=N")).is_valid())
+        self.assertFalse(IntelForm(dict(DEFAULTS, override_settings="enable_keyboard=N")).is_valid())
+
     def test_validation(self):
         self.assertEqual(set(DEFAULTS), set(IntelForm().fields))
         self.assertEqual(len(CATALOG), 150)
@@ -208,7 +308,7 @@ class PrivateBuildTests(TestCase):
             {"id_server": "id.example.test"},
             {"api_server": "https://user:pass@example.test"},
             {"override_settings": "password=invalid"},
-            {"default_settings": "allow-remove-wallpaper=Y"},
+            {"platform": "macos", "default_settings": "allow-remove-wallpaper=Y"},
             {"default_settings": "theme=dark;theme=light"},
             {"keyboard": "true"},
             {"override_settings": "theme=$(invalid)"},
@@ -239,10 +339,14 @@ class PrivateBuildTests(TestCase):
                 "Y",
             )
         with self.assertRaises(ValueError):
-            validate({"wallpaper": "Y"})
+            validate({"platform": "macos", "override_settings": "allow-remove-wallpaper=Y"})
         with self.assertRaises(ValueError):
             validate(
-                {"platform": "windows", "wallpaper": "N", "override_settings": "allow-remove-wallpaper=Y"}
+                {
+                    "platform": "windows",
+                    "wallpaper": "N",
+                    "override_settings": "allow-remove-wallpaper=Y",
+                }
             )
 
     def test_non_mac_archive(self):
@@ -266,7 +370,7 @@ class PrivateBuildTests(TestCase):
             open_image(io.BytesIO(blob), len(blob), self.key, REPO, salt, RUN_ID, "linux")
 
     def test_macos_pair(self):
-        salt, token = seal_request(DEFAULTS, self.key, REPO)
+        salt, token = seal_request(dict(DEFAULTS, platform="macos"), self.key, REPO)
         self.run_step("plan", token)
         opts = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         jobs = json.loads(opts["matrix"])["include"]
@@ -286,7 +390,10 @@ class PrivateBuildTests(TestCase):
             page = self.client.get("/jobs/123456/", secure=True)
             self.assertContains(page, "/download/macos-arm64/")
             self.assertNotContains(page, "/download/macos/")
-            self.assertEqual(self.client.get("/jobs/123456/download/linux/", secure=True).status_code, 404)
+            self.assertEqual(
+                self.client.get("/jobs/123456/download/linux/", secure=True).status_code,
+                404,
+            )
 
     def test_protected_art(self):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -358,7 +465,14 @@ class PrivateBuildTests(TestCase):
             self.assertNotIn(hidden, json.dumps(wire))
         encrypted = self.make_image(wire["inputs"]["encrypted_request"])
         patched = (self.root / "libs/hbb_common/src/config.rs").read_text()
-        for name in ("id.example.test", "zh-cn", "image_quality", "theme", "show_remote_cursor", "conn-type"):
+        for name in (
+            "id.example.test",
+            "zh-cn",
+            "image_quality",
+            "theme",
+            "show_remote_cursor",
+            "conn-type",
+        ):
             self.assertIn(name, patched)
         success = response(
             {
@@ -380,7 +494,16 @@ class PrivateBuildTests(TestCase):
         storage = response(None)
         storage.status_code = 302
         storage.headers = {"Location": "https://sample.blob.core.windows.net/objects/dummy"}
-        api.side_effect = [success, listing, success, listing, storage, success, listing, storage]
+        api.side_effect = [
+            success,
+            listing,
+            success,
+            listing,
+            storage,
+            success,
+            listing,
+            storage,
+        ]
         self.assertContains(self.client.get(start.url, secure=True), "下载 Intel · x86_64 DMG")
         with patch("rdgenerator.secure.github.requests.Session") as session:
             storage_client = session.return_value.__enter__.return_value

@@ -36,13 +36,14 @@
               <div class="color"><input type="color" aria-label="选择{{ f.label }}" data-color="{{ f.name }}">{{ f }}<button type="button" title="还原原版颜色" data-reset="{{ f.name }}">还原</button></div>
             {% else %}{{ f }}{% endif %}
             {{ f.errors }}<small class="why" hidden></small>
+            {% if f.name == "api_server" %}<small class="api-note" id="api-check">第三方 API 连接延迟修复（Fix connection delay when using third-party API）未启用。此版本保留与 ID 服务器的安全握手。</small>{% endif %}
           </div>
         {% endfor %}
         </div>{% if note %}<p class="note">{{ note }}</p>{% endif %}</div>
         {% endfor %}
         {% if name == "security" %}
         <details><summary>连接提示与系统授权</summary>
-        <p class="note">第三方 API 连接保留加密握手，不应用旧版延迟补丁。连接窗口保持可见。Linux 屏幕共享沿用系统授权。此站点不提供预置固定密码、隐藏连接窗口或绕过系统授权的开关。</p></details>
+        <p class="note">连接窗口保持可见。Linux 屏幕共享沿用系统授权。此站点不提供预置固定密码、隐藏连接窗口或绕过系统授权的开关。</p></details>
         {% elif name == "visual" %}
         <div class="section">
           <h2>品牌图片</h2>
@@ -90,7 +91,7 @@
     </aside>
   </div>
   </form>
-  <dialog id="confirm-build"><h2>确认提交构建</h2><p id="confirm-target"></p><p class="note">提交后将使用 GitHub Actions 构建。请确认填写的是服务器公钥，没有包含密码或令牌。</p><div class="actions"><button id="cancel" type="button">继续编辑</button><button class="submit" type="button" id="go">确认提交</button></div></dialog>
+  <dialog id="confirm-build"><h2>确认提交构建</h2><p id="confirm-target"></p><p id="confirm-permissions" class="permission-review"></p><p class="note">提交后将使用 GitHub Actions 构建。请确认填写的是服务器公钥，没有包含密码或令牌。</p><div class="actions"><button id="cancel" type="button">继续编辑</button><button class="submit" type="button" id="go">确认提交</button></div></dialog>
 </div>
 {{ ui|json_script:"builder-ui" }}
 <script>{% include "builder.js" %}</script>

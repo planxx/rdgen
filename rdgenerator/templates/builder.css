@@ -171,3 +171,12 @@ svg{width:18px;height:18px;flex-shrink:0;fill:none;stroke:currentColor;stroke-wi
  .account{margin:24px auto}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+/* Match the form's positive, two-state permission labels. */
+.studio .row .actions select{height:34px;width:88px;font-size:14px;padding:3px 26px 3px 11px;background-position:right 7px center}
+.studio .row .actions{flex-wrap:wrap;max-width:100%}
+.studio .row>div:first-child{min-width:0}
+.studio .api-note{margin-top:8px;font-size:13px;overflow-wrap:anywhere}
+.studio .permission-review{background:var(--accent-bg);color:var(--ink);font-size:14px;padding:12px 14px;border-radius:8px;line-height:1.7}
+.studio .alert,.studio .notice{overflow-wrap:anywhere}
+@media(max-width:1060px){.studio .row{flex-wrap:wrap;gap:8px}.studio .row>div:first-child{flex:1 1 200px}}

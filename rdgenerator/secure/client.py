@@ -22,7 +22,7 @@ TARGETS = {
     "linux": ("Linux · x86_64", "deb"),
     "android": ("Android · ARM64", "apk"),
 }
-CHOICES = {k: v for k, v in TARGETS.items() if k != "macos-arm64"}
+CHOICES = {k: TARGETS[k] for k in ("windows", "windows-x86", "linux", "android")}
 CHOICES["macos"] = ("macOS", "dmg")
 WIN = ("windows", "windows-x86")
 MAC = ("macos", "macos-arm64")
@@ -62,19 +62,25 @@ LANGUAGES = {
     "default": "跟随系统",
 }
 FLAGS = ["disable_installation", "disable_settings", "x_offline", "no_update"]
-BASIC = {"theme": "theme", "language": "lang", "view_style": "view-style", "image_quality": "image-quality"}
+BASIC = {
+    "theme": "theme",
+    "language": "lang",
+    "view_style": "view-style",
+    "image_quality": "image-quality",
+}
 SECURITY = {
     "lan_discovery": "enable-lan-discovery",
     "direct_ip": "direct-server",
     "approve": "approve-mode",
     "verification": "verification-method",
     "wallpaper": "allow-remove-wallpaper",
+    "auto_close": "allow-auto-disconnect",
 }
 DEFAULTS = {
-    "platform": "macos",
+    "platform": "windows",
     "version": "1.5.5",
     "config_name": "",
-    "app_name": "RustDesk",
+    "app_name": "",
     "direction": "both",
     "id_server": "",
     "server_port": "",
@@ -87,18 +93,33 @@ DEFAULTS = {
     "android_id": "",
     "default_settings": "",
     "override_settings": "",
-    "idle_minutes": "",
+    "auto_close": "N",
+    "idle_minutes": "10",
     "theme_mode": "default",
-    "permission_mode": "keep",
+    "permission_mode": "custom",
+    "approve": "password-click",
+    "verification": "use-both-passwords",
+    "lan_discovery": "Y",
+    "direct_ip": "N",
+    "wallpaper": "Y",
+    "theme": "system",
+    "language": "default",
+    "image_quality": "balanced",
+    "view_style": "original",
     **dict.fromkeys(FLAGS, "N"),
     **dict.fromkeys(COLORS, ""),
-    **dict.fromkeys({**BASIC, **SECURITY, **PERMISSIONS}, "keep"),
+    **{k: "N" if k == "remote_config" else "Y" for k in PERMISSIONS},
 }
 
 # Never accept credentials in a distributable binary, or suppress connection notices or OS consent.
 UNAVAILABLE = {
     **dict.fromkeys(
-        ["password", "proxy-password", "preset-address-book-password", "default-connect-password"],
+        [
+            "password",
+            "proxy-password",
+            "preset-address-book-password",
+            "default-connect-password",
+        ],
         "请在设备上单独设置凭据",
     ),
     **dict.fromkeys(
@@ -136,6 +157,7 @@ PLATFORMS = {
     ),
     **{k: ("android",) for k, v in CATALOG.items() if v[3] == "Android" and not k.startswith("keep-awake")},
     "allow-remove-wallpaper": (*WIN, "linux"),
+    "use-texture-render": ("windows", "linux", *MAC),
 }
 OPTIONS = {k: v for k, v in CATALOG.items() if k not in UNAVAILABLE}
 
@@ -193,9 +215,19 @@ def check_value(k, v):
     return v in kind.split(", ")
 
 
+def applicable(target, key):
+    return target in PLATFORMS.get(key, TARGETS)
+
+
 def validate(fields):
-    need(isinstance(fields, dict) and not (fields.keys() - DEFAULTS.keys()), "配置中有未知参数。")
-    need(all(isinstance(v, str) and len(v) <= 4096 for v in fields.values()), "参数格式错误或过长。")
+    need(
+        isinstance(fields, dict) and not (fields.keys() - DEFAULTS.keys()),
+        "配置中有未知参数。",
+    )
+    need(
+        all(isinstance(v, str) and len(v) <= 4096 for v in fields.values()),
+        "参数格式错误或过长。",
+    )
     d = {**DEFAULTS, **fields}
     target, ver = d["platform"], d["version"]
     need(target in TARGETS and ver in PINS, "平台或版本不在支持列表中。")
@@ -205,7 +237,8 @@ def validate(fields):
         "应用名应为英文字母开头的字母和数字组合，最多 40 位。",
     )
     need(
-        re.fullmatch(r"[a-zA-Z0-9_-]{0,48}", d["config_name"]), "配置名只允许英文字母、数字、下划线和短横线。"
+        re.fullmatch(r"[a-zA-Z0-9_-]{0,48}", d["config_name"]),
+        "配置名只允许英文字母、数字、下划线和短横线。",
     )
     need(
         not d["company"] or re.fullmatch(r"[\w ().,，。（）·-]{1,80}", d["company"]),
@@ -248,7 +281,14 @@ def validate(fields):
         if name == "api_server":
             need("/" not in u[8:], "API 只填写 HTTPS 域名和可选端口。")
     host, port, key, api, relay = (
-        d[k].strip() for k in ("id_server", "server_port", "public_key", "api_server", "relay_server")
+        d[k].strip()
+        for k in (
+            "id_server",
+            "server_port",
+            "public_key",
+            "api_server",
+            "relay_server",
+        )
     )
     maps = {"DEFAULT_SETTINGS": {}}
     defaults = maps["DEFAULT_SETTINGS"]
@@ -273,12 +313,15 @@ def validate(fields):
         v = v.strip()
         need(k in OPTIONS, UNAVAILABLE.get(k, "不支持这个高级选项，请从目录选择。"))
         group, name, label, _, kind, *_ = CATALOG[k]
-        need(target in PLATFORMS.get(k, TARGETS), f"当前平台不支持「{label}」。")
+        need(applicable(target, k), f"当前平台不支持「{label}」。")
         need(ver not in CATALOG[k][-1], f"所选版本不支持「{label}」。")
         need(check_value(k, v), f"「{label}」的取值不正确，允许 {kind}。")
         table = group + "SETTINGS" if group in ("HARD_", "BUILTIN_") else mode + "_" + group + "SETTINGS"
         dest = maps.setdefault(table, {})
-        need(name not in dest or dest[name] == v, f"「{label}」重复且取值冲突，请清除其中一处。")
+        need(
+            name not in dest or dest[name] == v,
+            f"「{label}」重复且取值冲突，请清除其中一处。",
+        )
         dest[name] = v
 
     need(d["direction"] in ("both", "incoming", "outgoing"), "连接方向无效。")
@@ -289,35 +332,42 @@ def validate(fields):
             put("DEFAULT", f, "Y")
     for field, key in BASIC.items():
         value = d[field]
-        if value != "keep":
-            put("OVERWRITE" if field == "theme" and d["theme_mode"] == "override" else "DEFAULT", key, value)
+        # The reference form leaves optional stock display settings unset.
+        # An explicit locked theme still needs to be written.
+        locked = field == "theme" and d["theme_mode"] == "override"
+        if value != DEFAULTS[field] or locked:
+            put("OVERWRITE" if locked else "DEFAULT", key, value)
     for field, key in SECURITY.items():
-        if d[field] != "keep":
-            put("OVERWRITE" if field != "verification" else "DEFAULT", key, d[field])
+        need(check_value(key, d[field]), f"「{CATALOG[key][2]}」取值不正确。")
+        if applicable(target, key):
+            put("DEFAULT" if field == "verification" else "OVERWRITE", key, d[field])
     idle = d["idle_minutes"].strip()
-    if idle:
-        put("OVERWRITE", "allow-auto-disconnect", "N" if idle == "0" else "Y")
-        if idle != "0":
-            put("OVERWRITE", "auto-disconnect-timeout", idle)
+    if d["auto_close"] == "Y":
+        put("OVERWRITE", "auto-disconnect-timeout", idle)
+    else:
+        need(not idle or integer(idle, 1, 65535), "空闲时间要求 1 至 65535 分钟。")
     preset = d["permission_mode"]
-    need(preset in ("keep", "custom", "full", "view"), "权限模式无效。")
-    if preset != "keep":
-        put("OVERWRITE", "access-mode", preset)
+    need(preset in ("custom", "full", "view"), "权限模式无效。")
+    put("OVERWRITE", "access-mode", preset)
     for field, key in PERMISSIONS.items():
-        value = d[field]
-        need(value in ("Y", "N", "keep"), "会话权限值不正确。")
-        if target not in PLATFORMS.get(key, TARGETS):
-            need(value == "keep", f"当前平台不支持「{CATALOG[key][2]}」。")
+        need(d[field] in ("Y", "N"), "会话权限值不正确。")
+        if not applicable(target, key):
             continue
-        if preset in ("full", "view"):
-            value = "Y" if preset == "full" else "N"
-        if value != "keep":
-            put("DEFAULT" if preset == "keep" else "OVERWRITE", key, value)
-    for mode, field in [("DEFAULT", "default_settings"), ("OVERWRITE", "override_settings")]:
+        value = {"full": "Y", "view": "N"}.get(preset, d[field])
+        put("OVERWRITE", key, value)
+    # Never silently turn an old manual deny into an allow by filling in a new default.
+    policy = {**maps["OVERWRITE_SETTINGS"], "verification-method": d["verification"]}
+    for mode, field in [
+        ("DEFAULT", "default_settings"),
+        ("OVERWRITE", "override_settings"),
+    ]:
         for row in re.split(r"[;\r\n]+", d[field]):
             if row.strip():
                 k, eq, v = row.partition("=")
                 need(eq, "高级设置每行写一项 key=value。")
+                option = k.strip().replace("_", "-")
+                if option in policy and policy[option] != v.strip():
+                    raise ValueError(f"高级设置「{option}」与表单不一致，请在对应的权限或连接选项中设置。")
                 put(mode, k, v)
     return app, maps
 
@@ -341,7 +391,9 @@ def apply_config(fields):
         )
         prefix = f"pub static ref {table}: RwLock<HashMap<String, String>> = "
         replace(
-            cfg, prefix + "Default::default();", prefix + "RwLock::new(HashMap::from([" + entries + "]));"
+            cfg,
+            prefix + "Default::default();",
+            prefix + "RwLock::new(HashMap::from([" + entries + "]));",
         )
     if app != "RustDesk":
         replace(
