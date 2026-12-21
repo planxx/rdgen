@@ -3,6 +3,7 @@
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -152,14 +153,27 @@ def android(target):
         text.replace("signingConfig signingConfigs.release", "signingConfig signingConfigs.debug"),
         encoding="utf-8",
     )
-    call("bash", f"flutter/ndk_{script}.sh")
+    # cargo-ndk 3.1.2 configures the linker but these scripts don't pass
+    # --bindgen. Use the Android NDK headers for target bindings.
+    # All pinned ndk_*.sh scripts target API 21. ARMv7 has three different
+    # spellings for the Cargo target, Clang target and sysroot directory.
+    sysroot = Path(os.environ["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+    include = sysroot / "usr/include"
+    clang = "armv7a-linux-androideabi" if abi == "armeabi-v7a" else triple
+    if not (include / "stdint.h").is_file() or not (include / runtime / "asm").is_dir():
+        raise ValueError("Missing target headers in Android NDK")
+    env = os.environ.copy()
+    env["BINDGEN_EXTRA_CLANG_ARGS_" + triple.replace("-", "_")] = shlex.join(
+        [
+            f"--target={clang}21", f"--sysroot={sysroot}",
+            "-isystem", str(include / runtime), "-isystem", str(include),
+        ]
+    )
+    subprocess.run(["bash", f"flutter/ndk_{script}.sh"], env=env, check=True)
     libs = app / "src/main/jniLibs" / abi
     libs.mkdir(parents=True, exist_ok=True)
     shutil.copy2(Path("target") / triple / "release/liblibrustdesk.so", libs / "librustdesk.so")
-    ndk = Path(os.environ["ANDROID_NDK_HOME"])
-    shutil.copy2(
-        ndk / "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib" / runtime / "libc++_shared.so", libs
-    )
+    shutil.copy2(sysroot / "usr/lib" / runtime / "libc++_shared.so", libs)
     call(
         "flutter", "build", "apk", "--release", "--target-platform", flutter, "--split-per-abi", cwd="flutter"
     )

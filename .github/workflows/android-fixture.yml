@@ -7,10 +7,20 @@ permissions:
   actions: read
 jobs:
   sample:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: android, triple: aarch64-linux-android, abi: arm64-v8a}
+          - {target: android-x64, triple: x86_64-linux-android, abi: x86_64}
+          - {target: android-armv7, triple: armv7-linux-androideabi, abi: armeabi-v7a}
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
       APP_NAME: DemoClient
+      QA_VARIANT: ${{ matrix.target }}
+      ARCH_ABI: ${{ matrix.abi }}
+      RUST_TRIPLE: ${{ matrix.triple }}
       PYTHONUTF8: '1'
       FLUTTER_SUPPRESS_ANALYTICS: 'true'
       VCPKG_BINARY_SOURCES: clear
@@ -81,26 +91,237 @@ jobs:
           echo "ANDROID_NDK_ROOT=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
           export ANDROID_NDK_HOME="${{ steps.ndk.outputs.ndk-path }}"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          rustup target add aarch64-linux-android
+          rustup target add "$RUST_TRIPLE"
           cargo install cargo-ndk --version 3.1.2 --locked
-          bash flutter/build_android_deps.sh arm64-v8a
+          bash flutter/build_android_deps.sh "$ARCH_ABI"
       - name: Use a static example with no private input
         working-directory: source
         run: |
           df -h .
           java -version
           echo '{"platform":"android","version":"1.5.5","app_name":"DemoClient","android_id":"com.example.demo"}' | python -I ../tools/rdgenerator/secure/client.py
-      - name: Build and inspect a sample without uploading it
+      - name: Compile an example for this ABI
         working-directory: source
         run: |
-          df -h .
-          if ! python -I ../tools/rdgenerator/secure/portable.py android; then
-            df -h .
-            echo "Retrying this sample with the upstream Gradle heap size"
-            sed -i 's/-Xmx1024M/-Xmx2g/' flutter/android/gradle.properties
-            python -I ../tools/rdgenerator/secure/portable.py android
-          fi
-          df -h .
+          cp flutter/android/app/build.gradle "$RUNNER_TEMP/example.gradle"
+          python -I ../tools/rdgenerator/secure/portable.py "$QA_VARIANT"
+      - name: Retry a failed sample with the upstream Gradle heap size
+        if: failure() && hashFiles('source/target/*/release/liblibrustdesk.so') != ''
+        working-directory: source
+        run: |
+          cp "$RUNNER_TEMP/example.gradle" flutter/android/app/build.gradle
+          sed -i 's/-Xmx1024M/-Xmx2g/' flutter/android/gradle.properties
+          python -I ../tools/rdgenerator/secure/portable.py "$QA_VARIANT"
+      - name: Verify APK locally without uploading it
+        if: "!cancelled() && hashFiles('out/client.bin') != ''"
+        run: |
+          set -euo pipefail
           tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
           "$tools/apksigner" verify --verbose "$PRIVATE_DIR/client.bin"
           "$tools/aapt" dump badging "$PRIVATE_DIR/client.bin" | grep -E '^(package:|application-label:|native-code:)'
+          python -I - <<'PY'
+          """Validate an APK without installing or extracting it."""
+
+          import hashlib
+          import re
+          import struct
+          import os
+          import zipfile
+          import zlib
+
+
+          MIB = 1024 * 1024
+          TARGETS = {
+              "android": {
+                  "android": "-aarch64.apk",
+                  "android-x64": "-x86_64.apk",
+                  "android-armv7": "-armv7.apk",
+              }
+          }
+          ABIS = {
+              "android": ("arm64-v8a", 2, 183),
+              "android-x64": ("x86_64", 2, 62),
+              "android-armv7": ("armeabi-v7a", 1, 40),
+          }
+
+
+          class CheckError(Exception):
+              pass
+
+
+          def need(ok, message):
+              if not ok:
+                  raise CheckError(message)
+
+
+          def u32(data, offset):
+              return struct.unpack_from("<I", data, offset)[0]
+
+
+          def axml(data):
+              # Android compiled XML. Read string-valued manifest attributes directly.
+              need(
+                  len(data) >= 36 and struct.unpack_from("<HHI", data) == (3, 8, len(data)),
+                  "AndroidManifest.xml 头部异常",
+              )
+              pool = None
+              attrs = {}
+              path = []
+              seen = set()
+              ns = "http://schemas.android.com/apk/res/android"
+
+              def string(idx):
+                  need(pool is not None and 0 <= idx < count, "清单字符串索引越界")
+                  pos = start + u32(pool, table + 4 * idx)
+                  need(start <= pos < stop, "清单字符串位置越界")
+                  if utf8:
+                      pos += 2 if pool[pos] & 128 else 1
+                      n = pool[pos]
+                      pos += 1
+                      if n & 128:
+                          n = ((n & 127) << 8) | pool[pos]
+                          pos += 1
+                      codec = "utf-8"
+                  else:
+                      n = struct.unpack_from("<H", pool, pos)[0]
+                      pos += 2
+                      if n & 32768:
+                          n = ((n & 32767) << 16) | struct.unpack_from("<H", pool, pos)[0]
+                          pos += 2
+                      n *= 2
+                      codec = "utf-16le"
+                  need(n <= 16384 and pos + n <= stop, "清单字符串不完整")
+                  return pool[pos : pos + n].decode(codec)
+
+              pos = 8
+              while pos < len(data):
+                  kind, head, size = struct.unpack_from("<HHI", data, pos)
+                  need(8 <= head <= size <= len(data) - pos, "清单分块长度异常")
+                  chunk = data[pos : pos + size]
+                  pos += size
+                  if kind == 1:
+                      need(pool is None and head >= 28, "清单字符串池异常")
+                      pool, table = chunk, head
+                      count, styles, flags, start, style_at = struct.unpack_from("<5I", chunk, 8)
+                      stop = style_at or size
+                      need(
+                          0 < count <= 65536 and head + 4 * (count + styles) <= start <= stop <= size,
+                          "清单字符串池不完整",
+                      )
+                      utf8 = flags & 0x100
+                  elif kind == 0x102:
+                      need(16 <= head <= size - 20 and len(path) < 200, "清单元素截断")
+                      element = string(u32(chunk, head + 4))
+                      path.append(element)
+                      if len(path) == 1:
+                          need(element == "manifest" and not seen, "清单根节点错误")
+                      if len(path) == 1 or path == ["manifest", "application"]:
+                          need(element not in seen, "清单节点重复")
+                          seen.add(element)
+                          off, stride, n = struct.unpack_from("<3H", chunk, head + 8)
+                          need(
+                              off >= 20 and stride >= 20 and head + off + n * stride <= size and n <= 2048,
+                              "清单属性表异常",
+                          )
+                          for i in range(n):
+                              at = head + off + i * stride
+                              uri, key, _, width, _, tag, value = struct.unpack_from("<IIIHBBI", chunk, at)
+                              key = string(key)
+                              if (element, key) not in {
+                                  ("manifest", "package"),
+                                  ("manifest", "versionName"),
+                                  ("application", "label"),
+                              }:
+                                  continue
+                              correct = (
+                                  uri == 0xFFFFFFFF
+                                  if key == "package"
+                                  else uri != 0xFFFFFFFF and string(uri) == ns
+                              )
+                              if not correct:
+                                  continue
+                              need(key not in attrs and width == 8, "清单关键属性无效")
+                              attrs[key] = string(value) if tag == 3 else None
+                  elif kind == 0x103:
+                      need(
+                          path and head >= 16 and size >= head + 8 and path.pop() == string(u32(chunk, head + 4)),
+                          "清单节点不完整",
+                      )
+              need(not path and seen == {"manifest", "application"}, "清单缺少应用节点")
+              return attrs
+
+
+          def inspect_package(f, variant, version, expected_id):
+              size = f.seek(0, 2)
+              need(MIB < size <= 512 * MIB, "APK 大小异常")
+              f.seek(0)
+              sha = hashlib.file_digest(f, "sha256").hexdigest()
+              f.seek(0)
+              need(f.read(4) == b"PK\x03\x04", "APK ZIP 文件头错误")
+              abi, elf_class, machine = ABIS[variant]
+              with zipfile.ZipFile(f) as z:
+                  infos = z.infolist()
+                  names = set(z.namelist())
+                  need(1 <= len(infos) <= 50000 and len(names) == len(infos), "APK 文件数量异常或存在重名项")
+                  need(sum(x.file_size for x in infos) <= 1536 * MIB, "APK 解压大小超过检查上限")
+                  need(
+                      all(
+                          not (x.flag_bits & 1) and x.compress_type in (0, 8) and x.file_size <= 512 * MIB
+                          for x in infos
+                      ),
+                      "APK 内容压缩方式或大小异常",
+                  )
+                  need(
+                      {"AndroidManifest.xml", "classes.dex", "resources.arsc"} <= names,
+                      "APK 缺少清单、代码或资源",
+                  )
+                  need(0 < z.getinfo("AndroidManifest.xml").file_size <= 4 * MIB, "清单文件过大或为空")
+                  fields = axml(z.read("AndroidManifest.xml"))
+                  app_id = fields.get("package") or ""
+                  need(
+                      re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+", app_id)
+                      and len(app_id) <= 255,
+                      "应用 ID 格式异常",
+                  )
+                  need(not expected_id or app_id == expected_id, "安卓应用 ID 与指定值不一致")
+                  app_version = fields.get("versionName") or ""
+                  need(re.fullmatch(r"[0-9a-zA-Z._+-]{1,80}", app_version), "缺少明确的版本名")
+                  need(version == "master" or version == app_version, "清单版本名与网页任务不一致")
+                  with z.open("classes.dex") as dex:
+                      header = dex.read(112)
+                  need(
+                      len(header) == 112
+                      and re.fullmatch(rb"dex\n[0-9]{3}\x00", header[:8])
+                      and u32(header, 32) == z.getinfo("classes.dex").file_size,
+                      "DEX 头或长度异常",
+                  )
+                  need(z.getinfo("resources.arsc").file_size > 0, "资源表为空")
+                  libs = {name for name in names if name.startswith("lib/") and name.endswith(".so")}
+                  required = {
+                      f"lib/{abi}/{s}.so" for s in ("libflutter", "libapp", "librustdesk", "libc++_shared")
+                  }
+                  need(required <= libs, "缺少目标架构的 Flutter、应用、RustDesk 或 C++ 核心库")
+                  for lib in libs:
+                      need(lib.startswith("lib/" + abi + "/") and lib.count("/") == 2, "发现混装架构的原生库")
+                      with z.open(lib) as stream:
+                          head = stream.read(64)
+                      need(
+                          len(head) >= 52
+                          and head[:7] == b"\x7fELF" + bytes([elf_class, 1, 1])
+                          and struct.unpack_from("<HH", head, 16) == (3, machine),
+                          "ELF 原生库类型或架构不匹配",
+                      )
+                  need(z.testzip() is None, "APK 文件 CRC 校验失败")
+              return (
+                  size,
+                  sha,
+                  f"APK · {abi} · {len(libs)} 个原生库 · CRC 通过",
+                  (app_id, app_version, fields.get("label")),
+              )
+
+          with open("out/client.bin", "rb") as f:
+              n, _, description, meta = inspect_package(f, os.environ["QA_VARIANT"], "1.5.5", "com.example.demo")
+              if meta[2] != "DemoClient":
+                  raise ValueError("Incorrect application label")
+              print("Sample APK passed checks", n, description, meta)
+          PY
