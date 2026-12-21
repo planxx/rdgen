@@ -49,6 +49,7 @@ if SECRET_KEY == RDGEN_BUILD_KEY:
 DEBUG = False
 ALLOWED_HOSTS = [require("RDGEN_HOST", r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")]
 ROOT_URLCONF = "rdgenerator.secure.urls"
+LOGOUT_REDIRECT_URL = "admin:login"
 LANGUAGE_CODE = "zh-hans"
 TIME_ZONE = "Asia/Shanghai"
 # Only expose the loopback application through an HTTPS proxy which overwrites this header.

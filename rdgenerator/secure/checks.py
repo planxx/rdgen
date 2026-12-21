@@ -184,8 +184,30 @@ class PrivateBuildTests(TestCase):
         self.assertContains(resp, "加密并提交构建")
         self.assertNotContains(resp, settings.RDGEN_BUILD_KEY)
         self.assertNotContains(resp, settings.GHBEARER)
-        self.client.post("/logout/", secure=True)
-        self.assertEqual(self.client.get("/", secure=True).status_code, 302)
+        response = self.client.post("/logout/", secure=True)
+        self.assertRedirects(response, "/login/", fetch_redirect_response=False)
+        login = self.client.get(response.url, secure=True)
+        self.assertContains(login, 'id="login-form"')
+        self.assertNotContains(login, "重新登录")
+        self.assertFalse(login.wsgi_request.user.is_authenticated)
+        self.assertRedirects(
+            self.client.get("/", secure=True), "/login/?next=/", fetch_redirect_response=False
+        )
+
+    def test_logout_requires_post_and_csrf(self):
+        c = Client(enforce_csrf_checks=True)
+        c.force_login(self.admin)
+        self.assertEqual(c.get("/logout/", secure=True).status_code, 405)
+        self.assertEqual(c.post("/logout/", secure=True).status_code, 403)
+        self.assertEqual(c.get("/", secure=True).status_code, 200)
+        response = c.post(
+            "/logout/",
+            {"next": "https://other.example.test/"},
+            secure=True,
+            HTTP_ORIGIN="https://testserver",
+            HTTP_X_CSRFTOKEN=c.cookies[settings.CSRF_COOKIE_NAME].value,
+        )
+        self.assertRedirects(response, "/login/", fetch_redirect_response=False)
 
     def test_csrf(self):
         c = Client(enforce_csrf_checks=True)
@@ -374,15 +396,52 @@ class PrivateBuildTests(TestCase):
         self.run_step("plan", token)
         opts = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         jobs = json.loads(opts["matrix"])["include"]
-        self.assertEqual([j["os"] for j in jobs], ["macos-26-intel", "macos-26"])
-        self.run_step("unlock", token, target="macos-arm64")
-        self.run_step("build", token, target="macos-arm64")
-        data = (self.work / github.PAYLOAD).read_bytes()
-        with open_image(io.BytesIO(data), len(data), self.key, REPO, salt, RUN_ID, "macos-arm64") as f:
-            self.assertEqual(f.read(), self.plain)
+        self.assertEqual(
+            [(j["platform"], j["os"]) for j in jobs],
+            [("macos", "macos-26-intel"), ("macos-arm64", "macos-26")],
+        )
+        mac = self.root / "flutter/macos"
+        project = mac / "Runner.xcodeproj/project.pbxproj"
+        project.parent.mkdir(parents=True)
+        (mac / "Podfile").write_text("platform :osx, '10.14'\n")
+        project.write_text("MACOSX_DEPLOYMENT_TARGET = 10.14;\n" * 2)
+        (self.root / "Cargo.toml").write_text('osx_minimum_system_version = "10.14"\n')
+        build_script = (
+            "# MACOSX_DEPLOYMENT_TARGET=10.14 cargo build\n"
+            "import os, sys\n"
+            "arm = os.environ['RDGEN_TARGET'] == 'macos-arm64'\n"
+            "assert ('--screencapturekit' in sys.argv) == arm\n"
+        )
+        cfg = self.root / "libs/hbb_common/src/config.rs"
+        original = cfg.read_bytes()
+        packages = {}
+        for target, version in (("macos", "10.14"), ("macos-arm64", "12.3")):
+            cfg.write_bytes(original)
+            (self.root / "build.py").write_text(build_script)
+            self.run_step("unlock", token, target=target)
+            self.run_step("build", token, target=target)
+            self.assertIn(f"MACOSX_DEPLOYMENT_TARGET={version} ", (self.root / "build.py").read_text())
+            self.assertEqual((mac / "Podfile").read_text().strip(), f"platform :osx, '{version}'")
+            self.assertEqual(project.read_text().count(f"MACOSX_DEPLOYMENT_TARGET = {version};"), 2)
+            self.assertIn(f'osx_minimum_system_version = "{version}"', (self.root / "Cargo.toml").read_text())
+            artifact = self.work / github.PAYLOAD
+            data = artifact.read_bytes()
+            artifact.unlink()
+            packages[target] = data
+            with open_image(io.BytesIO(data), len(data), self.key, REPO, salt, RUN_ID, target) as f:
+                self.assertEqual(f.read(), self.plain)
+        data = packages["macos-arm64"]
         with self.assertRaises(InvalidTag):
             open_image(io.BytesIO(data), len(data), self.key, REPO, salt, RUN_ID)
         GithubRun.objects.create(uuid=salt, status="sealed-v2:macos:1.5.5:Test", github_run_id=RUN_ID)
+        with (
+            patch.object(github, "status", return_value="success"),
+            patch.object(github, "available", return_value={"client-sealed-" + k for k in packages}),
+        ):
+            page = self.client.get("/jobs/123456/", secure=True)
+            self.assertContains(page, "构建成功")
+            self.assertContains(page, "/download/macos/")
+            self.assertContains(page, "/download/macos-arm64/")
         with (
             patch.object(github, "status", return_value="failure"),
             patch.object(github, "available", return_value={"client-sealed-macos-arm64"}),

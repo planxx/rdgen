@@ -158,7 +158,9 @@ async function build() {
   console.log('Building client. Detailed compiler output stays off the public log.');
   let filename = 'client.bin';
   if (platform.startsWith('macos')) {
-    run(python, ['build.py', '--flutter', '--hwcodec', '--unix-file-copy-paste']);
+    const args = ['build.py', '--flutter', '--hwcodec', '--unix-file-copy-paste'];
+    if (platform === 'macos-arm64') args.push('--screencapturekit');
+    run(python, args);
     stage = 'architecture check, ad-hoc signing or disk image verification';
     run('/bin/bash', [tool('package.sh')], undefined, opts);
     filename = 'client.dmg';

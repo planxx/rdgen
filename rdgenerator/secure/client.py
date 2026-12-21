@@ -382,6 +382,17 @@ def apply_config(fields):
         need(before in src, "不匹配的源码布局")
         path.write_text(src.replace(before, after), encoding="utf-8")
 
+    # Match the pinned upstream ARM64 build. Intel keeps its own deployment target.
+    if d["platform"] == "macos-arm64":
+        replace("build.py", "MACOSX_DEPLOYMENT_TARGET=10.14", "MACOSX_DEPLOYMENT_TARGET=12.3")
+        replace("flutter/macos/Podfile", "platform :osx, '10.14'", "platform :osx, '12.3'")
+        replace("Cargo.toml", 'osx_minimum_system_version = "10.14"', 'osx_minimum_system_version = "12.3"')
+        replace(
+            "flutter/macos/Runner.xcodeproj/project.pbxproj",
+            "MACOSX_DEPLOYMENT_TARGET = 10.14;",
+            "MACOSX_DEPLOYMENT_TARGET = 12.3;",
+        )
+
     cfg = "libs/hbb_common/src/config.rs"
     for table, values in maps.items():
         if not values:
