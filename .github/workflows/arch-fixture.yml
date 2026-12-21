@@ -1,0 +1,53 @@
+name: Test Arch packaging on a public fixture
+on:
+  push:
+    branches: [ci/linux-package-check]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: tools
+          sparse-checkout: rdgenerator/secure
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rustdesk/rustdesk
+          ref: c8fcee54fa301850cbe22190e0c2dc38ba4f67bf
+          path: packaging
+          sparse-checkout: res
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Prepare a public dummy executable and two libraries
+        run: |
+          set -euo pipefail
+          rm -rf packaging/.git
+          dest=packaging/flutter/build/linux/x64/release/bundle
+          drm=packaging/third_party/libdrmtap/build-pkg
+          mkdir -p "$dest/lib" "$drm"
+          echo 'int main(void) {return 0;}' | gcc -g -Wl,--build-id -o "$dest/rustdesk" -x c -
+          echo 'void test_function(void) {}' | gcc -g -shared -fPIC -Wl,--build-id -o "$dest/lib/librustdesk.so" -x c -
+          echo 'void other_function(void) {}' | gcc -g -shared -fPIC -Wl,--build-id -o "$drm/libdrmtap.so.0.1" -x c -
+          docker pull archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+          docker tag archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e archlinux/archlinux:base-devel
+      - name: Exercise package selection with the real Arch makepkg
+        run: |
+          python -I - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("tools/rdgenerator/secure").resolve()))
+          import linux
+          try:
+              path = linux.arch_linux(Path("packaging").resolve())
+              print("Selected fixture package:", path.name)
+          finally:
+              print("Fixture outputs:", sorted(p.name for p in Path("packaging/res").glob("*.pkg.tar.*")))
+          PY
