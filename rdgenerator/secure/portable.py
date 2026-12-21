@@ -3,9 +3,11 @@
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -141,6 +143,48 @@ def verify_elf(stream, machine):
         raise ValueError("Wrong ELF architecture")
 
 
+# Scope failover to the disposable Android build. This also covers Flutter's
+# included Gradle project, which declares its own settings-level repositories.
+CENTRAL_MIRROR = '''import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+def routeCentral = { repos ->
+    repos.withType(MavenArtifactRepository).all { repo ->
+        if (repo.url?.toString()?.replaceAll('/+$', '') in
+                ['https://repo.maven.apache.org/maven2', 'https://repo1.maven.org/maven2']) {
+            repo.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+        }
+    }
+}
+gradle.beforeSettings { settings ->
+    routeCentral(settings.pluginManagement.repositories)
+    routeCentral(settings.dependencyResolutionManagement.repositories)
+}
+gradle.allprojects { project ->
+    routeCentral(project.buildscript.repositories)
+    routeCentral(project.repositories)
+}
+'''
+
+
+def flutter_apk(platform):
+    command = ['flutter', 'build', 'apk', '--release', '--target-platform', platform, '--split-per-abi']
+    with tempfile.TemporaryDirectory(prefix='apk-gradle-') as home, tempfile.TemporaryFile() as log:
+        env = dict(os.environ, GRADLE_USER_HOME=home)
+        result = subprocess.run(command, cwd='flutter', env=env, check=False, stdout=log, stderr=subprocess.STDOUT)
+        if not result.returncode:
+            return
+        # Keep private logs off the CI console. Retry only a Maven Central 429.
+        log.seek(max(0, log.tell() - 524288))
+        if not re.search(
+            rb'https://(?:repo\.maven\.apache\.org|repo1\.maven\.org)/maven2/[^\r\n]*status code 429\b',
+            log.read(),
+        ):
+            result.check_returncode()
+        init = Path(home) / 'init.d'
+        init.mkdir(exist_ok=True)
+        (init / 'central.gradle').write_text(CENTRAL_MIRROR, encoding='utf-8')
+        subprocess.run(command, cwd='flutter', env=env, check=True)
+
+
 def android(target):
     abi, triple, runtime, script, flutter, machine = ANDROID[target]
     app = Path("flutter/android/app")
@@ -152,17 +196,35 @@ def android(target):
         text.replace("signingConfig signingConfigs.release", "signingConfig signingConfigs.debug"),
         encoding="utf-8",
     )
-    call("bash", f"flutter/ndk_{script}.sh")
+    # Match the upstream Android release build. The default 1 GiB heap
+    # can run out during R8 and the release lint tasks on a clean runner.
+    properties = app.parent / "gradle.properties"
+    properties.write_text(
+        properties.read_text(encoding="utf-8").replace("org.gradle.jvmargs=-Xmx1024M", "org.gradle.jvmargs=-Xmx2g"),
+        encoding="utf-8",
+    )
+    # cargo-ndk 3.1.2 configures the linker but these scripts don't pass
+    # --bindgen. Use the Android NDK headers for target bindings.
+    # All pinned ndk_*.sh scripts target API 21. ARMv7 has three different
+    # spellings for the Cargo target, Clang target and sysroot directory.
+    sysroot = Path(os.environ["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+    include = sysroot / "usr/include"
+    clang = "armv7a-linux-androideabi" if abi == "armeabi-v7a" else triple
+    if not (include / "stdint.h").is_file() or not (include / runtime / "asm").is_dir():
+        raise ValueError("Missing target headers in Android NDK")
+    env = os.environ.copy()
+    env["BINDGEN_EXTRA_CLANG_ARGS_" + triple.replace("-", "_")] = shlex.join(
+        [
+            f"--target={clang}21", f"--sysroot={sysroot}",
+            "-isystem", str(include / runtime), "-isystem", str(include),
+        ]
+    )
+    subprocess.run(["bash", f"flutter/ndk_{script}.sh"], env=env, check=True)
     libs = app / "src/main/jniLibs" / abi
     libs.mkdir(parents=True, exist_ok=True)
     shutil.copy2(Path("target") / triple / "release/liblibrustdesk.so", libs / "librustdesk.so")
-    ndk = Path(os.environ["ANDROID_NDK_HOME"])
-    shutil.copy2(
-        ndk / "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib" / runtime / "libc++_shared.so", libs
-    )
-    call(
-        "flutter", "build", "apk", "--release", "--target-platform", flutter, "--split-per-abi", cwd="flutter"
-    )
+    shutil.copy2(sysroot / "usr/lib" / runtime / "libc++_shared.so", libs)
+    flutter_apk(flutter)
     apk = Path(f"flutter/build/app/outputs/flutter-apk/app-{abi}-release.apk")
     with zipfile.ZipFile(apk) as package:
         if package.testzip() or "AndroidManifest.xml" not in package.namelist():
