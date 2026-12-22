@@ -105,6 +105,27 @@
   form.addEventListener('input',e=>{if(e.target.name&&!e.target.type.includes('file'))preview();});
 
   const keyOf=row=>row.split('=')[0].trim().replaceAll('_','-');
+  const fillStatus=get('fill-status');
+  get('fill-defaults').onclick=()=>{
+    const box=el('default_settings');
+    const used=new Set([box.value,val('override_settings')].flatMap(s=>s.split(/[\r\n;]+/).map(keyOf)));
+    const extra=Object.entries(ui.default_rules).filter(([key])=>!used.has(key)).map(([k,v])=>k+'='+v);
+    if(!extra.length){
+      fillStatus.textContent='没有缺少的默认项。';
+      return;
+    }
+    const text=[box.value.trimEnd(),...extra].filter(Boolean).join('\n');
+    if(text.length>box.maxLength){
+      fillStatus.textContent='剩余空间不足，未更改配置。';
+      return;
+    }
+    box.value=text;
+    render();
+    fillStatus.textContent='已补齐 '+extra.length+' 项。';
+  };
+  for(const field of ['default_settings','override_settings']){
+    el(field).addEventListener('input',()=>{fillStatus.textContent='';});
+  }
   function advancedValue(k){
     if(pending.has(k.key))return pending.get(k.key);
     for(const box of ['override_settings','default_settings']){
@@ -127,6 +148,7 @@
     if(at<0)rows.push(item.key+'='+value);
     else if(item.kind==='Y, N')rows[at]=item.key+'='+value;
     pending.delete(item.key);
+    fillStatus.textContent='';
     box.value=rows.join('\n');
     box.focus();box.scrollIntoView({block:'center'});
     const i=rows.findIndex(r=>r.split('=')[0].trim().replaceAll('_','-')===item.key);
@@ -293,7 +315,7 @@
         }).join('\n');
       }
     }
-    manual={};pending.clear();
+    manual={};pending.clear();fillStatus.textContent='';
     for(const [k,v] of Object.entries(out))el(k).value=v;
     for(const k of images){
       const data=new DataTransfer();if(files[k])data.items.add(files[k]);el(k).files=data.files;showFile(k);

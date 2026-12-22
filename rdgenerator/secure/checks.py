@@ -259,6 +259,48 @@ class PrivateBuildTests(TestCase):
         with self.assertRaises(ValueError):
             validate({"delayFix": "Y"})
 
+    def test_new_profile_defaults_are_editable_and_never_forced(self):
+        rules = (
+            "enable-udp-punch=Y\nenable-webrtc=Y\n"
+            "allow-websocket=N\nshow-quality-monitor=Y\ntemporary-password-length=8"
+        )
+        page = self.client.get("/", secure=True)
+        initial = page.context_data["form"].initial
+        self.assertEqual(initial["default_settings"], rules)
+        self.assertEqual(initial["override_settings"], "")
+        self.assertContains(page, rules)
+        self.assertContains(page, 'id="fill-defaults"')
+        expected = {
+            "LOCAL_SETTINGS": {"enable-udp-punch": "Y", "enable-webrtc": "Y"},
+            "DISPLAY_SETTINGS": {"show_quality_monitor": "Y"},
+            "SETTINGS": {"allow-websocket": "N", "temporary-password-length": "8"},
+        }
+        for target in TARGETS:
+            for version in PINS:
+                _, maps = validate(dict(initial, platform=target, version=version))
+                self.assertEqual(maps["DEFAULT_LOCAL_SETTINGS"], expected["LOCAL_SETTINGS"])
+                for group, items in expected.items():
+                    for key, value in items.items():
+                        self.assertEqual(maps["DEFAULT_" + group][key], value)
+                        self.assertNotIn(key, maps.get("OVERWRITE_" + group, {}))
+        choices = IntelForm(dict(initial, language="en", theme="dark"))
+        self.assertTrue(choices.is_valid(), choices.errors)
+        self.assertEqual(choices.cleaned_data["default_settings"], rules)
+        self.assertEqual(
+            validate(choices.cleaned_data)[1]["DEFAULT_LOCAL_SETTINGS"],
+            dict(expected["LOCAL_SETTINGS"], lang="en", theme="dark"),
+        )
+        edited = IntelForm(dict(initial, default_settings="enable-webrtc=N"))
+        self.assertTrue(edited.is_valid(), edited.errors)
+        self.assertEqual(validate(edited.cleaned_data)[1]["DEFAULT_LOCAL_SETTINGS"], {"enable-webrtc": "N"})
+        cleared = IntelForm(dict(initial, default_settings=""))
+        self.assertTrue(cleared.is_valid(), cleared.errors)
+        self.assertEqual(validate(cleared.cleaned_data)[1], validate({})[1])
+        bad = self.client.post("/", dict(initial, default_settings="temporary-password-length=7"), secure=True)
+        self.assertTrue(bad.context_data["form"].errors)
+        self.assertContains(bad, "temporary-password-length=7")
+        self.assertNotContains(bad, rules)
+
     def test_compiled_policy(self):
         app, profile = validate({})
         self.assertEqual(app, "RustDesk")

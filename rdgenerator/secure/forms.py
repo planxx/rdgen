@@ -18,6 +18,16 @@ from .client import (
 )
 from .packages import OUTPUTS, SUMMARY
 
+# These are suggestions for a new form only. Keep the runner's fallback and
+# imported profiles neutral so that deleting a line really removes the setting.
+DEFAULT_RULES = {
+    "enable-udp-punch": "Y",
+    "enable-webrtc": "Y",
+    "allow-websocket": "N",
+    "show-quality-monitor": "Y",
+    "temporary-password-length": "8",
+}
+
 
 def choice(label, choices, **kwargs):
     return forms.ChoiceField(label=label, choices=choices, **kwargs)
@@ -132,7 +142,9 @@ class IntelForm(forms.Form):
             if data["permission_mode"] in ("full", "view"):
                 for key in PERMISSIONS:
                     data[key] = "Y" if data["permission_mode"] == "full" else "N"
-        super().__init__(data, initial=DEFAULTS.copy(), label_suffix="", **kwargs)
+        initial = DEFAULTS.copy()
+        initial["default_settings"] = "\n".join(f"{k}={v}" for k, v in DEFAULT_RULES.items())
+        super().__init__(data, initial=initial, label_suffix="", **kwargs)
 
     def clean(self):
         data = super().clean()
@@ -216,7 +228,7 @@ PANELS = [
             (
                 "配置规则",
                 "default_settings override_settings",
-                "每行写一项 key=value。默认值允许用户调整，强制值优先。目录中选好允许或禁止后，点击默认或强制写入。",
+                "每行写一项 key=value。默认值允许用户调整，强制值优先。「补齐默认项」只添加缺少的规则，保留已填的默认值和强制值。",
             )
         ],
     ),
@@ -278,6 +290,7 @@ def ui(form):
         "ui": {
             "keys": catalog,
             "defaults": DEFAULTS,
+            "default_rules": DEFAULT_RULES,
             "permissions": PERMISSIONS,
             "platforms": PLATFORMS,
             "colors": COLORS,

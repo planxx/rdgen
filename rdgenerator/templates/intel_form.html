@@ -39,7 +39,14 @@
             {% if f.name == "api_server" %}<small class="api-note" id="api-check">第三方 API 连接延迟修复（Fix connection delay when using third-party API）未启用。此版本保留与 ID 服务器的安全握手。</small>{% endif %}
           </div>
         {% endfor %}
-        </div>{% if note %}<p class="note">{{ note }}</p>{% endif %}</div>
+        </div>{% if note %}<p class="note">{{ note }}</p>{% endif %}
+        {% if name == "advanced" %}
+        <div class="actions">
+          <button type="button" id="fill-defaults">补齐默认项</button>
+          <small id="fill-status" role="status"></small>
+        </div>
+        {% endif %}
+        </div>
         {% endfor %}
         {% if name == "security" %}
         <details><summary>连接提示与系统授权</summary>
