@@ -35,7 +35,23 @@ Linux 使用原生 x86_64 和 ARM64 两台构建机，先生成两份 DEB。后�
 
 1. 仓库 Settings → Environments → New environment，名称为 `rdgen-intel`。在 Deployment branches and tags 下选择 Selected branches and tags，只允许 Branch `master`。可额外启用审批。
 2. 在本地用密码管理器生成 32 字节随机数（64 位十六进制），保存在密码管理器及服务器的受限配置中。在该环境的 Environment secrets 添加同值 `RDGEN_BUILD_KEY`。不要放到 Variables、表单、Git 历史、聊天或日志中。不要与其他项目共用。轮换前先下载仍需保留的文件，旧密钥和站点任务记录丢失会使旧包无法通过站点解密。
-3. 生成一个仅限此仓库的 fine-grained personal access token，Actions 设为 Read and write，保留自动的 Metadata 读取权限。令牌只放在网站服务器的 `GHBEARER` 中。不要将其放入构建环境。
+3. 长期运行的站点推荐安装私有 GitHub App。只为目标仓库授权 Actions 读写和默认的 Metadata 读取，关闭 Webhook 和用户 OAuth。原有站点可继续使用单仓库、相同权限的 fine-grained personal access token。两种认证方式只能启用一种，认证材料均只在服务器上配置。
+
+### 使用 GitHub App
+
+在应用设置中生成 PEM 私钥，用安全通道传到服务器的 /etc/rdgen/github-app.pem，目录和文件归 root 所有，分别为 0700 和 0600。不得放进仓库、网站或 Actions。记录应用的 Client ID（也可使用数字 App ID）和目标仓库的安装 ID。私钥是长期凭据，需要单独保护和定期轮换。保留原来的 RDGEN_BUILD_KEY 和任务数据库。
+
+从 intel.env 移除 GHBEARER，填入 RDGEN_APP_ID 和 RDGEN_APP_INSTALLATION。使用 systemd 的 LoadCredential 为 rdgen-intel.service 和 rdgen-archive.service 各增加以下独立配置。Web 的 RDGEN_APP_ACCESS 设为 write，归档服务改为 read。两个进程使用同一 App，权限区分作用于各自申请的短期令牌。
+
+```ini
+[Service]
+LoadCredential=rdgen-app.pem:/etc/rdgen/github-app.pem
+Environment=RDGEN_APP_ACCESS=write
+```
+
+重新加载 systemd 并重启 Web。在下一次归档任务启动时新设置生效。通过服务管理器启动在线管理命令时同样需要传入凭据。应用只对当前仓库申请指定 Actions 权限的令牌，保存在进程内存中。有效期剩余五分钟以内时，下一个请求会主动换取新令牌。读取遇到 401 会重试一次，提交构建不会重试。访问本地归档不触发令牌申请。失败时不回退到个人令牌。先验证新构建的提交和加密归档，再撤销旧令牌。
+
+用 `.venv/bin/python manage.py test rdgenerator.secure.app_checks` 运行离线签名、权限、刷新及异常测试。
 
 ## 部署参考
 
@@ -48,7 +64,9 @@ Linux 使用原生 x86_64 和 ARM64 两台构建机，先生成两份 DEB。后�
 | RDGEN_HOST | 专用域名，不含协议、端口或路径 |
 | RDGEN_REPO | GitHub 所有者/仓库名 |
 | RDGEN_BUILD_KEY | 与 GitHub 环境密钥相同的 64 位十六进制值 |
-| GHBEARER | 仅限该仓库的 GitHub 令牌 |
+| GHBEARER | 仅限该仓库的 GitHub 个人令牌。App 模式下删除此项 |
+| RDGEN_APP_ID | App 模式下的 Client ID 或数字 App ID |
+| RDGEN_APP_INSTALLATION | App 模式下的数字安装 ID |
 | SECRET_KEY | 独立生成的 Django 密钥，建议 80 位随机十六进制值 |
 
 ```bash

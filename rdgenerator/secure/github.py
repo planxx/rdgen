@@ -9,6 +9,7 @@ import requests
 from cryptography.exceptions import InvalidTag
 from django.conf import settings
 
+from . import github_app
 from .packages import ORIGINAL, artifact, describe
 from .seal import MAX_IMAGE, open_image, seal_request
 
@@ -24,22 +25,29 @@ class BuildError(Exception):
 
 def _api(method, path, *, payload=None, redirect=False):
     url = f"https://api.github.com/repos/{settings.RDGEN_REPO}/actions/{path}"
-    headers = {
-        "Authorization": "Bearer " + settings.GHBEARER,
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2026-03-10",
-    }
+    app = bool(settings.RDGEN_APP_ID)
+    if app and method != "GET" and settings.RDGEN_APP_ACCESS != "write":
+        raise BuildError("此服务仅允许读取构建任务。")
     try:
-        with requests.request(
-            method, url, headers=headers, json=payload, timeout=(8, 25), allow_redirects=False
-        ) as response:
-            if redirect and response.status_code == 302:
-                return response.headers.get("Location", "")
-            if not redirect and response.status_code == 200:
-                content = response.json()
-                if isinstance(content, dict):
-                    return content
-            raise BuildError(f"GitHub 请求未成功（HTTP {response.status_code}），请检查任务和 Actions 权限。")
+        # Only repeat read requests on a definite authentication failure. Never replay a dispatch.
+        for attempt in range(2):
+            token = github_app.access_token() if app else settings.GHBEARER
+            headers = github_app.headers(token)
+            call = github_app.request if app else requests.request
+            with call(method, url, headers=headers, json=payload, timeout=(8, 25), allow_redirects=False) as response:
+                if app and response.status_code == 401:
+                    github_app.invalidate(token)
+                    if method == "GET" and not attempt:
+                        continue
+                if redirect and response.status_code == 302:
+                    return response.headers.get("Location", "")
+                if not redirect and response.status_code == 200:
+                    content = response.json()
+                    if isinstance(content, dict):
+                        return content
+                raise BuildError(f"GitHub 请求未成功（HTTP {response.status_code}），请检查任务和 Actions 权限。")
+    except github_app.AppError as exc:
+        raise BuildError(str(exc)) from None
     except (requests.RequestException, ValueError):
         raise BuildError(
             "GitHub 响应异常。提交结果不确定时，请先在 Actions 查看任务，避免重复提交。"

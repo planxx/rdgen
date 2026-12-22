@@ -42,7 +42,17 @@ def require(name, pattern):
 
 SECRET_KEY = require("SECRET_KEY", r"[a-zA-Z0-9_+=/-]{50,256}")
 RDGEN_BUILD_KEY = require("RDGEN_BUILD_KEY", r"[a-fA-F0-9]{64}")
-GHBEARER = require("GHBEARER", r"[a-zA-Z0-9_]{20,512}")
+# App credentials are opt-in. Never fall back to a personal credential in App mode.
+if "RDGEN_APP_ID" in os.environ or "RDGEN_APP_INSTALLATION" in os.environ:
+    RDGEN_APP_ID = require("RDGEN_APP_ID", r"[A-Za-z0-9_.-]{1,64}")
+    RDGEN_APP_INSTALLATION = require("RDGEN_APP_INSTALLATION", r"[1-9][0-9]{0,18}")
+    RDGEN_APP_ACCESS = os.environ.get("RDGEN_APP_ACCESS", "write")
+    if RDGEN_APP_ACCESS not in ("read", "write") or os.environ.get("GHBEARER"):
+        raise ImproperlyConfigured("Use only GitHub App credentials and a valid Actions permission.")
+    GHBEARER = ""
+else:
+    RDGEN_APP_ID = RDGEN_APP_INSTALLATION = RDGEN_APP_ACCESS = ""
+    GHBEARER = require("GHBEARER", r"[a-zA-Z0-9_]{20,512}")
 RDGEN_REPO = require("RDGEN_REPO", r"[A-Za-z0-9-]+/[A-Za-z0-9_-]+")
 if SECRET_KEY == RDGEN_BUILD_KEY:
     raise ImproperlyConfigured("Use separate Django and build keys.")
