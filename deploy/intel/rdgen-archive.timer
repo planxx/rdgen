@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for completed RDGen installers
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=3min
+AccuracySec=10s
+Unit=rdgen-archive.service
+
+[Install]
+WantedBy=timers.target

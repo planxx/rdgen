@@ -1,0 +1,23 @@
+[Unit]
+Description=RDGen encrypted installer archive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=rdgen
+Group=rdgen
+WorkingDirectory=/opt/rdgen
+Environment=DJANGO_SETTINGS_MODULE=rdgen.intel_settings
+Environment=RDGEN_STATE_DIR=/var/lib/rdgen
+EnvironmentFile=/etc/rdgen/intel.env
+ExecStart=/opt/rdgen/.venv/bin/python -B -u -m rdgenerator.secure.archive_worker
+UMask=0077
+TimeoutStartSec=2h
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/rdgen
+LimitCORE=0
+Nice=10

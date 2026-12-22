@@ -8,7 +8,7 @@
   <title>{{ title }} · RDGen</title>
   {% if branded %}<link rel="icon" href="{% static 'studio/mark.webp' %}" type="image/webp">{% endif %}
   {% block extrahead %}{% endblock %}
-  <style>{% include "builder.css" %}</style>
+  <style>{% include "builder.css" %}{% if archive_enabled %}{% include "archive.css" %}{% endif %}</style>
 </head>
 <body>
 {% if has_permission %}

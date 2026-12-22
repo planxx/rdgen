@@ -82,9 +82,10 @@
         </div>
         <p class="note sign"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg><span id="signed"></span></p>
         <button type="submit" class="submit" id="submit-build"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>加密并提交构建</button>
-        <p class="note">安装包加密保留 7 天，登录本站下载。</p>
+        <p class="note">{% if archive_enabled %}构建完成后自动加密归档，登录本站下载。{% else %}安装包加密保留 7 天，登录本站下载。{% endif %}</p>
       </div>
       <div class="recent"><h2>最近构建</h2>
+        {% if archive_enabled %}<a class="archive-link" href="{% url 'admin:archive' %}"><strong>安装包归档</strong> · 查看全部历史 →</a>{% endif %}
         {% for job in jobs %}<a href="{% url 'admin:intel_job' job.run_id %}"><strong>{{ job.title }} · {{ job.kind }}</strong><small>{{ job.target }} · #{{ job.run_id }}</small></a>
         {% empty %}<p class="note empty">暂无构建记录</p>{% endfor %}
       </div>

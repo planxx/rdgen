@@ -73,3 +73,32 @@ export DJANGO_SETTINGS_MODULE=rdgen.intel_settings
 ## 验收
 
 使用 Node.js 24 和测试环境变量运行 `.venv/bin/python manage.py test rdgenerator.secure.checks`。离线测试使用模拟 GitHub、编译器和磁盘镜像。在线验收请依次提交各平台，核对任务页的架构、文件数、下载文件名及安装包内容，并在相应设备上试装。原来的 Run workflow 明文表单不再用于此工作流。
+
+## 本地加密归档
+
+仅供使用独立设置的站点启用。部署前备份数据库，用受限的独立位置保管原构建密钥。不要将密钥或站点的导入清单提交到仓库。
+
+- 归档位于 SQLite 数据库同级的 `archive/`，目录权限 0700，归档文件 0600。必须置于 Web 根目录之外，禁止通过静态路径或 Nginx 别名直接提供。
+- 服务只处理本机数据库中登记的任务。每份文件按任务编号和变体分开存放。写入前核对 GitHub 来源、压缩包和加密载荷，验证认证标签并计算明文 SHA-256。解密时沿用原任务标识及密钥，验证后才返回响应。
+- 磁盘上长期保留的是 `installer.enc` 和校验记录。摘要是解密后安装包的 SHA-256。任务页和 `/archive/` 都要求登录且具备超级管理员权限。查看归档不依赖 GitHub。未归档的文件仍可按原方式从 GitHub 下载。
+- 专用部署程序初始化历史清单并固定首次导入的包。对于仅从新任务开始归档的全新站点，配置环境变量后，由服务用户执行下方初始化命令一次。已有归档时保留原索引，禁止重新初始化。
+
+```bash
+.venv/bin/python manage.py shell -c 'from rdgenerator.models import GithubRun; from rdgenerator.secure.archive import initialize; initialize(GithubRun.objects.order_by("-pk").values_list("pk",flat=True).first() or 0, {})'
+```
+
+将同目录的 rdgen-archive.service 里的 /opt/rdgen 替换为实际站点目录。核对用户、环境文件与状态目录后安装两个单元。启动定时器，检查服务运行结果。
+
+```bash
+systemctl daemon-reload
+systemctl enable --now rdgen-archive.timer
+systemctl start rdgen-archive.service
+systemctl list-timers rdgen-archive.timer
+journalctl -u rdgen-archive.service -n 30 --no-pager
+```
+
+定时器在上次检查结束后约三分钟再运行，独占锁防止重复抓取。未完成的任务等待下一轮。成功归档的文件不会再次下载。首次导入中断后重新执行原部署程序。用服务用户和对应的受限环境运行 `.venv/bin/python -B -m rdgenerator.secure.archive_worker --verify`，可离线检查现有文件和首次导入清单。运行 `.venv/bin/python manage.py test rdgenerator.secure.archive_checks` 可执行独立的合成数据测试。
+
+默认不自动删除。按天清理从归档时间计算，受保护的首次导入文件不参与自动清理。管理员手动移除时必须输入对应任务编号。移除仅影响本地文件，同时保留标记，阻止定时器再次下载。需要恢复时从可信备份还原。
+
+备份时暂停归档任务和站点写入，将 archive 整个目录、SQLite 一致性快照和站点版本一同保存。原构建密钥另行安全备份，恢复时保持仓库标识和密钥相同。保留本机密文不能防止磁盘故障或密钥丢失。

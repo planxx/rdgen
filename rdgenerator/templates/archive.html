@@ -1,0 +1,70 @@
+{% extends "studio_base.html" %}
+{% block content %}
+<div class="history">
+  <a href="{% url 'admin:index' %}">← 返回构建页面</a>
+  <div class="history-head">
+    <div><h1>安装包归档</h1><p>本地加密保存，下载时解密并校验 SHA-256。</p></div>
+    <form method="get" role="search"><input type="search" name="q" value="{{ query }}" placeholder="配置名、平台或任务编号" aria-label="筛选历史" maxlength="64"><button type="submit">搜索</button>{% if query %}<a href="{% url 'admin:archive' %}">清除</a>{% endif %}</form>
+  </div>
+  {% if problem %}<p class="alert" role="alert">{{ problem }} <a href="{% url 'admin:archive' %}">回到归档</a></p>
+  {% else %}
+  {% if notice %}<p class="history-note" role="status">{{ notice }}</p>{% endif %}
+  <section class="history-panel">
+    <div class="history-overview">
+      <div><small>匹配的构建任务</small><strong>{{ page.paginator.count }} 次</strong></div>
+      <div><small>本页本地副本</small><strong>{{ count }} 份 · {{ bytes|filesizeformat }}</strong></div>
+      <div><small>自动清理</small><strong>{% if days %}保留 {{ days }} 天{% else %}永久保留{% endif %}</strong></div>
+      <div><small>上次自动检查 · 北京时间</small><strong>{% if checked %}{{ checked|date:"m-d H:i" }}{% else %}等待首次运行{% endif %}</strong></div>
+    </div>
+    {% if failures %}<p class="alert" role="alert">上次自动检查出现 {{ failures }} 个错误。请查看 rdgen-archive.service 日志。</p>{% endif %}
+    <details class="policy">
+      <summary>设置本地保留期限</summary>
+      <p>默认永久保存。设置天数后，下一次自动检查会清理已超过期限的本地副本，按归档时间计算。标为「长期保护」的文件始终免于自动清理。</p>
+      <form action="{% url 'admin:archive_policy' %}" method="post">{% csrf_token %}
+        <select name="days" aria-label="本地保留期限">{% for n in choices %}<option value="{{ n }}"{% if n == days %} selected{% endif %}>{% if n %}保留 {{ n }} 天{% else %}永久保留{% endif %}</option>{% endfor %}</select>
+        <label><input type="checkbox" name="confirm" value="yes"> 选择按天清理时，我确认到期副本会被删除。</label>
+        <button type="submit">保存设置</button>
+      </form>
+    </details>
+  </section>
+  {% for job in jobs %}
+  <article class="history-panel">
+    <div class="history-title">
+      <div><h2>{{ job.title }} <span>{{ job.target }}</span></h2>
+        <small>#{{ job.run_id }} · {{ job.version }} · 已归档 {{ job.files|length }}/{{ job.outputs|length }}</small>
+      </div>
+      <a href="{% url 'admin:intel_job' job.run_id %}">查看任务 →</a>
+    </div>
+    {% if job.warning %}<p class="alert" role="alert">{{ job.warning }}</p>{% endif %}
+    {% for file in job.files %}
+    <div class="history-file">
+      <div class="history-info">
+        <strong>{{ file.name }}</strong>
+        <small>{{ file.caption }} · {{ file.size|filesizeformat }} · {{ file.date|date:"Y-m-d H:i" }}{% if file.pinned %} <span class="stored">长期保护</span>{% endif %}</small>
+        <details class="sum"><summary>SHA-256</summary><code>{{ file.sha256 }}</code></details>
+      </div>
+      <a class="get-file" href="{% url 'admin:package_download' job.run_id file.target %}" aria-label="下载 {{ file.name }} · {{ file.caption }}">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>下载
+      </a>
+      <details class="remove-file"><summary>移除</summary>
+        <form method="post" action="{% url 'admin:archive_remove' job.run_id file.target %}">{% csrf_token %}
+          <input type="hidden" name="sha256" value="{{ file.sha256 }}">
+          <p>仅删除本地的 {{ file.name }}（{{ file.caption }}）。不会自动重新归档，GitHub 副本过期后可能无法恢复。</p>
+          <label>输入任务编号 {{ job.run_id }} 确认<input name="confirm" inputmode="numeric" autocomplete="off" required maxlength="19"></label>
+          <button type="submit">确认移除本地副本</button>
+        </form>
+      </details>
+    </div>
+    {% empty %}
+    <p class="no-local">暂无本地副本。新构建会自动归档，旧任务可从任务页检查 GitHub 副本。</p>
+    {% endfor %}
+  </article>
+  {% empty %}<p class="history-panel">没有匹配的任务。</p>{% endfor %}
+  {% if page.has_other_pages %}<nav class="history-pages" aria-label="历史分页">
+    {% if page.has_previous %}<a href="?page={{ page.previous_page_number }}&amp;q={{ query|urlencode }}">上一页</a>{% endif %}
+    第 {{ page.number }} / {{ page.paginator.num_pages }} 页
+    {% if page.has_next %}<a href="?page={{ page.next_page_number }}&amp;q={{ query|urlencode }}">下一页</a>{% endif %}
+  </nav>{% endif %}
+  {% endif %}
+</div>
+{% endblock %}

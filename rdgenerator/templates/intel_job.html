@@ -3,6 +3,7 @@
 {% block content %}
 <section class="account job">
   <a href="{% url 'admin:index' %}">返回构建页面</a>
+  {% if archive_enabled %}　<a href="{% url 'admin:archive' %}">安装包归档</a>{% endif %}
   <div class="strip">
     <div><h1>{{ label }}</h1>
     <p>{{ job.title }} · #{{ run_id }}</p>
@@ -20,10 +21,13 @@
       {% if package.done %}
         <a class="button submit" href="{% if packages|length == 1 %}{% url 'admin:intel_download' run_id %}{% else %}{% url 'admin:package_download' run_id package.variant %}{% endif %}">下载 {{ package.caption }}</a>
         <small>{{ package.filename }}</small>
-      {% else %}<span>{{ package.caption }} · {% if active %}等待安装包{% else %}未生成或已过期{% endif %}</span>{% endif %}
+        {% if package.local %}<span class="stored">已归档 · 本地加密副本</span>
+        <details class="sum"><summary>SHA-256</summary><code>{{ package.local.sha256 }}</code></details>
+        {% elif archive_enabled %}<small>GitHub 临时副本</small>{% endif %}
+      {% else %}<span>{{ package.caption }} · {% if active %}等待安装包{% elif package.local.damaged %}归档需要检查{% else %}未生成或已过期{% endif %}</span>{% endif %}
       </div>
     {% endfor %}
-    <p class="note">服务器会在下载前解密并校验。加密文件在 GitHub 保留 7 天。</p>
+    <p class="note">{% if archive_enabled %}优先读取本地归档。GitHub 临时副本保留 7 天，本地副本按归档设置保留。{% else %}加密文件在 GitHub 保留 7 天。{% endif %}服务器会在下载前解密并校验。</p>
     {% if job.platform == "macos" or job.platform == "macos-arm64" %}<p class="note">DMG 使用临时签名，未经 Apple 公证。</p>{% elif job.platform == "android" %}<p class="note">APK 使用临时测试签名，不能覆盖安装不同签名的版本。</p>{% elif job.platform == "windows" or job.platform == "windows-x86" %}<p class="note">Windows 安装包未签名。32 位和 64 位的 EXE 同名，请分目录保存。</p>{% endif %}
   {% endif %}
   <div class="actions"><a href="{% url 'admin:intel_job' run_id %}">刷新状态</a><a href="{{ log_url }}" rel="noreferrer">查看 GitHub 日志</a></div>

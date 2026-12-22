@@ -1,0 +1,57 @@
+.history{max-width:1040px;margin:0 auto;overflow-wrap:anywhere}
+.history h1{margin:0 0 4px;font-size:30px;line-height:1.25}
+.history h2{font-size:19px;line-height:1.5;margin:0}
+.history p,.history small,.history h2 span,.sum summary{color:var(--muted)}
+.history h2 span{font-weight:500;font-size:15px;margin-left:9px}
+.history small,.history-file strong,.sum code{display:block}
+.history small,.history p,.sum{font-size:14px}
+.history-panel{padding:22px 26px;margin-top:18px;background:white;border:1px solid var(--line);border-radius:14px}
+.history-head,.history-title,.history-head form,.policy form,.history-pages,.policy label,.get-file{display:flex;align-items:center;gap:14px}
+.history-head,.history-title{justify-content:space-between}
+.history-head{margin:20px 0 26px}
+.history-head form{flex:0 1 372px;gap:8px}
+.history button,.history a,.policy select{width:auto;flex-shrink:0;white-space:nowrap}
+.history button,.history .get-file,.history .get-file:hover{background:var(--accent);color:white;border-color:var(--accent);font-weight:600;text-decoration:none}
+.history button{padding:0 18px}
+.history .get-file{gap:7px;padding:8px 18px;border-radius:8px;font-size:15px}
+.history button:hover,.history .get-file:hover{background:#004bbf;color:white}
+.history-overview{display:grid;grid-template-columns:1fr 1.4fr 1fr 1.2fr;gap:20px}
+.history-overview strong{display:block;font-size:18px;margin-top:4px}
+.history-note,.stored{color:#006357;background:#e4f8f5;padding:3px 8px;border-radius:6px;font-size:13px;font-weight:550}
+.history .history-note{padding:12px 16px;color:#006357}
+.history .alert,.history .remove-file summary{color:#a52b42}
+.history-title{padding-bottom:12px}
+.history-file,.policy,.no-local{border-top:1px solid var(--line)}
+.history-file{display:grid;grid-template-columns:1fr auto auto;gap:14px 24px;align-items:center;padding:16px 0}
+.history-file:last-child{padding-bottom:0}
+.history-info,.sum{overflow-wrap:anywhere}
+.history-info small,.sum{margin-top:5px}
+.sum code{user-select:all;font-size:13px;margin-top:5px}
+.policy{margin-top:18px;padding-top:12px}
+.policy summary,.history-file summary{width:fit-content;font-size:14px}
+.policy summary{color:var(--accent)}
+.policy form{margin-top:12px;flex-wrap:wrap}
+.policy label{font-size:14px;gap:7px}
+.history .policy input{height:17px;width:17px}
+.history .policy select{padding-right:36px}
+.history .policy p,.no-local{padding-top:10px}
+.history .remove-file[open]{grid-column:1/-1;background:#fff6f6;padding:14px;border-radius:10px}
+.history .remove-file[open] form{margin-top:8px;display:flex;align-items:end;gap:12px;flex-wrap:wrap;font-size:14px}
+.remove-file p{width:100%}
+.remove-file label input{display:block;margin-top:5px}
+.history .remove-file button,.history .remove-file button:hover{background:#a52b42;border-color:#a52b42;color:#fff}
+.history-pages{justify-content:center;margin:22px 0}
+.job .stored{display:table;margin:6px auto}
+@media(max-width:800px){
+ .history-head{display:block}.history-head form{margin-top:16px}
+ .history-overview{grid-template-columns:1fr 1fr}
+ .history-panel{padding:16px}
+ .history h2 span{display:block;margin:0}
+ .history-file{gap:8px 10px;grid-template-columns:1fr auto}
+ .history .remove-file{grid-column:1/-1}
+ .history .get-file{padding:8px 12px}
+ .history-title{align-items:start}
+ .history-title a{font-size:14px}
+ .history-file small{line-height:1.9}
+ .history-overview strong{font-size:16px}
+}
