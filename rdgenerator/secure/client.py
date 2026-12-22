@@ -290,7 +290,8 @@ def validate(fields):
             "relay_server",
         )
     )
-    maps = {"DEFAULT_SETTINGS": {}}
+    # Match RDGen. Flutter and Sciter both read this link's visibility from get_builtin_option.
+    maps = {"DEFAULT_SETTINGS": {}, "BUILTIN_SETTINGS": {"hide-powered-by-me": "Y"}}
     defaults = maps["DEFAULT_SETTINGS"]
     if host or key or api or relay or port:
         need(host and key, "自建服务器请同时填写 ID 主机和公钥。全部留空可使用原版。")

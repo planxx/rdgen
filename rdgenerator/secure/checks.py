@@ -96,6 +96,7 @@ class PrivateBuildTests(TestCase):
         tables = (
             "DEFAULT_SETTINGS",
             "OVERWRITE_SETTINGS",
+            "BUILTIN_SETTINGS",
             "HARD_SETTINGS",
             "DEFAULT_LOCAL_SETTINGS",
             "OVERWRITE_LOCAL_SETTINGS",
@@ -353,8 +354,11 @@ class PrivateBuildTests(TestCase):
     def test_catalog(self):
         for target in TARGETS:
             for version in PINS:
-                _app, maps = validate({"platform": target, "version": version, "language": "zh-cn"})
+                _app, maps = validate(
+                    {"platform": target, "version": version, "language": "zh-cn", "app_name": "Example"}
+                )
                 self.assertIn("zh-cn", str(maps))
+                self.assertEqual(maps["BUILTIN_SETTINGS"]["hide-powered-by-me"], "Y")
         for field in [
             "hide-tray",
             "password",
@@ -734,6 +738,8 @@ class PrivateBuildTests(TestCase):
             self.assertNotIn(hidden, json.dumps(wire))
         encrypted = self.make_image(wire["inputs"]["encrypted_request"])
         patched = (self.root / "libs/hbb_common/src/config.rs").read_text()
+        builtins = next(line for line in patched.splitlines() if "ref BUILTIN_SETTINGS:" in line)
+        self.assertIn('("hide-powered-by-me".to_owned(), "Y".to_owned())', builtins)
         for name in (
             "id.example.test",
             "zh-cn",
