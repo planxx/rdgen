@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -21,7 +22,7 @@ from django.test import Client, TestCase, override_settings
 from rdgenerator.models import GithubRun
 
 from . import art, github
-from .client import CATALOG, DEFAULTS, OPTIONS, PERMISSIONS, PINS, TARGETS, validate
+from .client import CATALOG, DEFAULTS, OPTIONS, PERMISSIONS, PINS, TARGETS, apply_config, validate
 from .forms import IntelForm
 from .packages import OUTPUTS
 from .seal import open_image, seal_request
@@ -107,6 +108,20 @@ class PrivateBuildTests(TestCase):
             "\n".join(
                 f"pub static ref {t}: RwLock<HashMap<String, String>> = Default::default();" for t in tables
             )
+            + '\npub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());\n'
+            'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];\n'
+            'pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";\n'
+            'pub const RENDEZVOUS_PORT: i32 = 21116;\npub const RELAY_PORT: i32 = 21117;\n'
+            'pub const WS_RENDEZVOUS_PORT: i32 = 21118;\npub const WS_RELAY_PORT: i32 = 21119;\n'
+        )
+        (self.root / "src").mkdir()
+        (self.root / "src/common.rs").write_text(
+            'let s0 = get_custom_rendezvous_server(custom);\n    if !s0.is_empty() {\n    }\n'
+            '    "https://admin.rustdesk.com".to_owned()\n'
+        )
+        (self.root / "src/rendezvous_mediator.rs").write_text(
+            'let mut relay_server = Config::get_option("relay-server");\n'
+            'if relay_server.is_empty() { relay_server = provided_by_rendezvous_server; }\n'
         )
         (self.root / "build.py").write_text(
             'import os\nassert "RDGEN_BUILD_KEY" not in os.environ\n'
@@ -392,6 +407,45 @@ class PrivateBuildTests(TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate(invalid)
+
+    def test_network_fields_use_embedded_endpoints_not_preferences(self):
+        for platform in TARGETS:
+            for direction in ("both", "incoming", "outgoing"):
+                _, maps = validate(dict(FIELDS, platform=platform, direction=direction))
+                for table in ("DEFAULT_SETTINGS", "OVERWRITE_SETTINGS"):
+                    self.assertFalse({"custom-rendezvous-server", "key", "api-server", "relay-server"} & maps[table].keys())
+                self.assertNotIn("hide-server-settings", maps["BUILTIN_SETTINGS"])
+                self.assertNotIn("hide-network-settings", maps["BUILTIN_SETTINGS"])
+
+    def test_embedded_custom_ports_and_announced_relay(self):
+        fields = dict(FIELDS, id_server="id.example.test", server_port="23116", api_server=FIELDS["api_server"] + "/",
+                      app_name="RustDesk", relay_server="", direction="both")
+        mediator = self.root / "src/rendezvous_mediator.rs"
+        original = mediator.read_bytes()
+        with chdir(self.root):
+            apply_config(fields)
+        self.assertEqual(mediator.read_bytes(), original)
+        cfg = (self.root / "libs/hbb_common/src/config.rs").read_text()
+        self.assertIn('&["id.example.test"]', cfg)
+        self.assertIn('"id.example.test:23116"', cfg)
+        self.assertIn(f'RS_PUB_KEY: &str = "{FIELDS["public_key"]}";', cfg)
+        for n, name in enumerate(("RENDEZVOUS", "RELAY", "WS_RENDEZVOUS", "WS_RELAY")):
+            self.assertIn(f"{name}_PORT: i32 = {23116+n};", cfg)
+        common = (self.root / "src/common.rs").read_text()
+        self.assertIn('"https://api.example.test".to_owned()', common)
+        self.assertIn('s0 != "id.example.test:23116"', common)
+
+    def test_bad_server_block_is_rejected_before_patch(self):
+        for bad in ({"server_port": "21119"}, {"id_server": "test:65533"}, {"id_server": "test:2"},
+                    {"id_server": "test\nabc"}, {"default_settings": "relay-server=other.test:21117"}):
+            with self.assertRaises(ValueError):
+                validate({**FIELDS, **bad})
+        cfg = self.root / "libs/hbb_common/src/config.rs"
+        original = cfg.read_bytes()
+        (self.root / "src/common.rs").write_text("unexpected API layout")
+        with chdir(self.root), self.assertRaises(ValueError):
+            apply_config(FIELDS)
+        self.assertEqual(cfg.read_bytes(), original)
 
     def test_catalog(self):
         for target in TARGETS:
@@ -780,6 +834,9 @@ class PrivateBuildTests(TestCase):
             self.assertNotIn(hidden, json.dumps(wire))
         encrypted = self.make_image(wire["inputs"]["encrypted_request"])
         patched = (self.root / "libs/hbb_common/src/config.rs").read_text()
+        self.assertIn('"relay.example.test:21117"', (self.root / "src/rendezvous_mediator.rs").read_text())
+        for option in ("custom-rendezvous-server", "api-server", "relay-server", "key"):
+            self.assertNotIn(f'("{option}".to_owned()', patched)
         builtins = next(line for line in patched.splitlines() if "ref BUILTIN_SETTINGS:" in line)
         self.assertIn('("hide-powered-by-me".to_owned(), "Y".to_owned())', builtins)
         for name in (

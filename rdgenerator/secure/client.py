@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 if __package__:
     from .catalog import CATALOG, PINS
@@ -219,7 +220,20 @@ def applicable(target, key):
     return target in PLATFORMS.get(key, TARGETS)
 
 
+class Servers(NamedTuple):
+    host: str
+    port: int
+    key: str
+    api: str
+    relay: str
+
+
 def validate(fields):
+    app, maps, _ = _profile(fields)
+    return app, maps
+
+
+def _profile(fields):
     need(
         isinstance(fields, dict) and not (fields.keys() - DEFAULTS.keys()),
         "配置中有未知参数。",
@@ -292,7 +306,7 @@ def validate(fields):
     )
     # Match RDGen. Flutter and Sciter both read this link's visibility from get_builtin_option.
     maps = {"DEFAULT_SETTINGS": {}, "BUILTIN_SETTINGS": {"hide-powered-by-me": "Y"}}
-    defaults = maps["DEFAULT_SETTINGS"]
+    servers = None
     if host or key or api or relay or port:
         need(host and key, "自建服务器请同时填写 ID 主机和公钥。全部留空可使用原版。")
         need(
@@ -303,11 +317,10 @@ def validate(fields):
             re.fullmatch(r"[a-zA-Z0-9+/]{43}=", key) and len(base64.b64decode(key, validate=True)) == 32,
             "请输入 id_ed25519.pub 中的完整公钥。",
         )
-        defaults.update({"custom-rendezvous-server": endpoint(host, port or 21116), "key": key})
-        if api:
-            defaults["api-server"] = api.rstrip("/")
-        if relay:
-            defaults["relay-server"] = endpoint(relay, 21117)
+        name, number = endpoint(host, port or 21116).split(":")
+        # The default API uses ID-2. The two WebSocket ports end at ID+3.
+        need(3 <= int(number) <= 65532, "ID 端口必须在 3 至 65532 之间。")
+        servers = Servers(name, int(number), key, api.rstrip("/"), endpoint(relay, 21117) if relay else "")
 
     def put(mode, k, v):
         k = k.strip().replace("_", "-")
@@ -370,12 +383,64 @@ def validate(fields):
                 if option in policy and policy[option] != v.strip():
                     raise ValueError(f"高级设置「{option}」与表单不一致，请在对应的权限或连接选项中设置。")
                 put(mode, k, v)
-    return app, maps
+    # A manually entered advanced relay policy remains an ordinary RustDesk option.
+    if servers and servers.relay:
+        need(
+            maps["DEFAULT_SETTINGS"].get("relay-server", servers.relay) == servers.relay,
+            "中继服务器重复且取值冲突，请清除其中一处。",
+        )
+    return app, maps, servers
+
+
+def embed_servers(servers):
+    """Use native RustDesk fallbacks. Never put customer values in the workflow or edit the settings UI."""
+    cfg = Path("libs/hbb_common/src/config.rs")
+    common = Path("src/common.rs")
+    edits = {}
+
+    def edit(path, before, after):
+        if path not in edits:
+            edits[path] = path.read_text(encoding="utf-8")
+        need(edits[path].count(before) == 1, "服务器常量与固定版本不匹配。")
+        edits[path] = edits[path].replace(before, after, 1)
+
+    address = json.dumps(f"{servers.host}:{servers.port}")
+    edit(cfg, 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];',
+         f'pub const RENDEZVOUS_SERVERS: &[&str] = &[{json.dumps(servers.host)}];')
+    edit(cfg, 'pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";',
+         f'pub const RS_PUB_KEY: &str = {json.dumps(servers.key)};')
+    for offset, label in enumerate(("RENDEZVOUS", "RELAY", "WS_RENDEZVOUS", "WS_RELAY")):
+        start = f"pub const {label}_PORT: i32 = "
+        edit(cfg, f"{start}{21116 + offset};", f"{start}{servers.port + offset};")
+
+    # Keep using_public_server() accurate when no local ID override is configured.
+    # Explicit local settings retain priority over PROD_RENDEZVOUS_SERVER.
+    prod = 'pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new('
+    edit(cfg, prod + '"".to_owned());', prod + address + '.to_owned());')
+    if servers.api:
+        # The explicit API already wins. Derive the API for another, manually chosen ID
+        # server, but use the configured HTTPS origin for the embedded ID server.
+        guard = 'let s0 = get_custom_rendezvous_server(custom);\n    if !s0.is_empty()'
+        edit(common, guard + ' {', guard + f' && s0 != {address} {{')
+        edit(common, '"https://admin.rustdesk.com".to_owned()', json.dumps(servers.api) + '.to_owned()')
+    if servers.relay:
+        # No patch for an empty relay: accept hbbs announcements and normal fallback.
+        # A local relay override or an explicitly different ID takes precedence.
+        start = 'let mut relay_server = Config::get_option("relay-server");'
+        edit(Path("src/rendezvous_mediator.rs"), start, start + (
+            '\n        if relay_server.is_empty() && Config::get_option("custom-rendezvous-server").is_empty() {'
+            f'\n            relay_server = {json.dumps(servers.relay)}.to_owned();'
+            '\n        }'
+        ))
+    for path, source in edits.items():
+        path.write_text(source, encoding="utf-8")
 
 
 def apply_config(fields):
-    app, maps = validate(fields)
+    app, maps, servers = _profile(fields)
     d = {**DEFAULTS, **fields}
+    if servers:
+        embed_servers(servers)
 
     def replace(path, before, after):
         path = Path(path)
