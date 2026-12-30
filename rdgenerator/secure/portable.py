@@ -1,5 +1,7 @@
 """Native packaging and architecture checks on disposable GitHub runners."""
 
+import hashlib
+import mmap
 import os
 import platform
 import re
@@ -34,6 +36,114 @@ def verify_pe(path, machine):
             raise ValueError("Incorrect PE architecture")
 
 
+# RustDesk 1.5.5 .github/workflows/flutter-build.yml, Windows x64 only.
+# Keep all driver files byte-identical, including the catalog and the INF.
+PRINTER_DIR = Path("drivers/RustDeskPrinterDriver")
+PRINTER_ADAPTER = Path("printer_driver_adapter.dll")
+PRINTER_DRIVER = "rustdesk_printer_driver_v4-1.4"
+PRINTER_ASSETS = {
+    PRINTER_DRIVER: "c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5",
+    PRINTER_ADAPTER.stem: "e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781",
+}
+
+
+def printer_payload():
+    # Retain the pinned inputs only in the private directory for this job.
+    files = {}
+    for asset, digest in PRINTER_ASSETS.items():
+        archive = Path(os.environ["PRIVATE_DIR"]) / (asset + ".zip")
+        if not archive.exists():
+            call(
+                "curl.exe", "--fail", "--silent", "--show-error", "--location",
+                "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+                "--max-time", "120", "--output", str(archive),
+                "https://github.com/rustdesk/hbb_common/releases/download/driver/" + archive.name,
+            )
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+            raise ValueError("Windows printer asset checksum mismatch")
+        with zipfile.ZipFile(archive) as source:
+            if asset == PRINTER_DRIVER:
+                for name in (
+                    "RustDeskPrinterDriver.inf", "rustdeskprinterdriver.cat",
+                    "RustDeskPrinterDriver.gpd", "RustDeskPrinterDriver-manifest.ini",
+                    "RustDeskPrinterDriverRenderFilter-PipelineConfig.xml",
+                    "RustDeskPrinterDriverRenderFilter.dll",
+                ):
+                    files[PRINTER_DIR / name] = source.read(asset + "/" + name)
+            else:
+                files[PRINTER_ADAPTER] = source.read(PRINTER_ADAPTER.name)
+    return files
+
+
+def stage_printer(src, files):
+    (src / PRINTER_DIR).mkdir(parents=True, exist_ok=True)
+    for path, data in files.items():
+        (src / path).write_bytes(data)
+        if path.suffix == ".dll":
+            verify_pe(src / path, 0x8664)
+
+
+def check_printer_exe(package, files):
+    # libs/portable/generate.py encodes length-prefixed paths and Brotli bytes.
+    import brotli
+
+    with package.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as exe:
+        for path, data in files.items():
+            name = os.path.join(".", str(path)).encode("utf-8")
+            tag = len(name).to_bytes(4, "big") + name
+            offset = exe.find(tag)
+            if offset < 0:
+                raise ValueError("Printer file missing from portable EXE")
+            offset += len(tag)
+            size = int.from_bytes(exe[offset : offset + 4], "big")
+            if not 0 < size <= 2**21 or brotli.decompress(exe[offset + 4 : offset + 4 + size]) != data:
+                raise ValueError("Incorrect printer file in portable EXE")
+
+
+def check_printer_msi(package, files):
+    # Python 3.12 on the Windows runner. Open the completed MSI read-only.
+    import msilib
+
+    db = msilib.OpenDatabase(str(package.resolve()), msilib.MSIDBOPEN_READONLY)
+
+    def query(sql):
+        view = db.OpenView(sql)
+        try:
+            view.Execute(None)
+            while row := view.Fetch():
+                yield row
+        finally:
+            view.Close()
+
+    try:
+        dirs = {
+            r.GetString(1): (r.GetString(2), r.GetString(3))
+            for r in query("SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`")
+        }
+        components = {
+            r.GetString(1): r.GetString(2)
+            for r in query("SELECT `Component`, `Directory_` FROM `Component`")
+        }
+        missing = {path.name.lower(): path for path in files}
+        for row in query("SELECT `FileName`, `Component_`, `FileSize` FROM `File`"):
+            name = row.GetString(1).split("|")[-1].lower()
+            if name not in missing:
+                continue
+            path = missing[name]
+            directory = components[row.GetString(2)]
+            for part in reversed(path.parent.parts):
+                directory, default = dirs[directory]
+                if default.split(":")[0].split("|")[-1].lower() != part.lower():
+                    raise ValueError("Incorrect printer directory in MSI")
+            if directory != "INSTALLFOLDER_INNER" or row.GetInteger(3) != len(files[path]):
+                raise ValueError("Incorrect printer component in MSI")
+            del missing[name]
+        if missing:
+            raise ValueError("Printer file missing from MSI")
+    finally:
+        db.Close()
+
+
 def windows(x86):
     if x86:
         call(sys.executable, "res/inline-sciter.py")
@@ -48,6 +158,7 @@ def windows(x86):
         shutil.copy2("target/release/rustdesk.exe", src / "rustdesk.exe")
         verify_pe(src / "sciter.dll", 0x14C)
     else:
+        printer = printer_payload()
         call(
             sys.executable,
             "build.py",
@@ -58,6 +169,7 @@ def windows(x86):
             "--vram",
         )
         src = single("flutter/build/windows/**/runner/Release/rustdesk.exe").resolve().parent
+        stage_printer(src, printer)
         resource = next(Path("flutter/build/windows").rglob("Runner.res"), None)
         if resource:
             shutil.copy2(resource, "libs/portable/Runner.res")
@@ -79,6 +191,8 @@ def windows(x86):
     )
     result = Path("target/release/rustdesk-portable-packer.exe")
     verify_pe(result, machine)
+    if not x86:
+        check_printer_exe(result, printer)
     return result
 
 
@@ -87,6 +201,9 @@ def msi():
     name = os.environ["APP_NAME"]
     src = single(f"flutter/build/windows/**/runner/Release/{name}.exe").resolve()
     verify_pe(src, 0x8664)
+    printer = printer_payload()
+    if any((src.parent / path).read_bytes() != data for path, data in printer.items()):
+        raise ValueError("Printer files changed before MSI packaging")
     version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     numeric = re.match(r"\d+\.\d+\.\d+", version).group()
     work = Path("res/msi")
@@ -115,6 +232,7 @@ def msi():
     with package.open("rb") as f:
         if f.read(8) != bytes.fromhex("d0cf11e0a1b11ae1"):
             raise ValueError("Missing MSI compound document")
+    check_printer_msi(package, printer)
     return package
 
 
