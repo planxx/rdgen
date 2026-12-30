@@ -6,7 +6,8 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: windows-2025
+    if: "!contains(github.event.head_commit.message, '[cross-check]')"
+    runs-on: windows-2022
     timeout-minutes: 22
     env:
       PYTHONUTF8: '1'
@@ -47,3 +48,41 @@ jobs:
         working-directory: source
         shell: pwsh
         run: python -I -B -u ../tools/tests/check_windows_printer.py
+
+  msi-cross-check:
+    if: contains(github.event.head_commit.message, '[cross-check]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: |
+            rdgenerator/secure
+            tests
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rustdesk/rustdesk
+          ref: c8fcee54fa301850cbe22190e0c2dc38ba4f67bf
+          sparse-checkout: |
+            libs/portable
+            res/msi
+          path: source
+          persist-credentials: false
+      - name: Prepare isolated MSI test tools
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends msitools wixl wine64 python3-brotli
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip -o python.zip
+          echo '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3  python.zip' | sha256sum -c -
+          unzip -q python.zip -d winpy
+      - name: Harvest, compress, build a test MSI and compare its contents
+        run: /usr/bin/python3 -I -B -u tests/cross_check_printer.py
+      - name: Check MSI metadata using Windows CPython 3.12 under Wine
+        env:
+          WINEDEBUG: '-all'
+          WINEDLLOVERRIDES: 'mscoree,mshtml='
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/fixture-wine"
+          /usr/lib/wine/wine64 winpy/python.exe -I -B -u tests/cross_check_printer.py
